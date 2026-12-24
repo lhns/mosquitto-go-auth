@@ -123,15 +123,9 @@ func NewLDAPWithFactory(authOpts map[string]string, logLevel log.Level, ldapClie
 	return &l, err
 }
 
-// reconnectLDAP replaces the service connection with a new one, bound as ldap_bind_dn. After an
-// error there is no service connection.
+// reconnectLDAP opens the service connection and binds it as ldap_bind_dn. It is called when there
+// is no service connection, and after an error there still is none.
 func (l *LDAP) reconnectLDAP() error {
-
-	if l.client != nil {
-		log.Debugf("Reconnecting to LDAP server")
-
-		l.closeClient()
-	}
 
 	log.Debugf("Connecting to LDAP server at %s", l.Url)
 
