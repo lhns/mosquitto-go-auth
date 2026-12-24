@@ -30,6 +30,8 @@ func GetName() string {
 	return "Custom plugin"
 }
 
+func main() {}
+
 func Halt() {
 	//Do whatever cleanup is needed.
 }

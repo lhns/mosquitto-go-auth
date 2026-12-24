@@ -54,7 +54,7 @@ func TestFileSqlite(t *testing.T) {
 	authOpts["sqlite_source"] = "../test-files/sqlite_test.db"
 	authOpts["sqlite_userquery"] = "SELECT password_hash FROM test_user WHERE username = ? limit 1"
 	authOpts["sqlite_superquery"] = "select count(*) from test_user where username = ? and is_admin = 1"
-	authOpts["sqlite_aclquery"] = "SELECT test_acl.topic FROM test_acl, test_user WHERE test_user.username = ? AND test_acl.test_user_id = test_user.id AND rw >= ?"
+	authOpts["sqlite_aclquery"] = "SELECT test_acl.topic FROM test_acl, test_user WHERE test_user.username = ? AND test_acl.test_user_id = test_user.id AND (rw & CASE ? WHEN 1 THEN 1 WHEN 2 THEN 2 WHEN 4 THEN 5 ELSE 0 END) <> 0"
 
 	Convey("Given valid params NewSqlite should return a Sqlite backend instance", t, func() {
 		sqlite, err := NewSqlite(authOpts, log.DebugLevel, hashing.NewHasher(authOpts, "sqlite"))
@@ -178,6 +178,36 @@ func TestFileSqlite(t *testing.T) {
 
 		})
 
+		//Single-bit rows: read (1), write (2) and subscribe (4) only grant what the bit mask allows.
+		_, err = sqlite.DB.Exec(aclQuery, userID, "rwtest/read", MOSQ_ACL_READ)
+		So(err, ShouldBeNil)
+		_, err = sqlite.DB.Exec(aclQuery, userID, "rwtest/write", MOSQ_ACL_WRITE)
+		So(err, ShouldBeNil)
+		_, err = sqlite.DB.Exec(aclQuery, userID, "rwtest/sub", MOSQ_ACL_SUBSCRIBE)
+		So(err, ShouldBeNil)
+
+		Convey("Given rows with a single rw bit, only the matching access types should pass", func() {
+			for _, tc := range []struct {
+				topic string
+				acc   int32
+				want  bool
+			}{
+				{"rwtest/read", MOSQ_ACL_READ, true},
+				{"rwtest/read", MOSQ_ACL_WRITE, false},
+				{"rwtest/read", MOSQ_ACL_SUBSCRIBE, true},
+				{"rwtest/write", MOSQ_ACL_READ, false},
+				{"rwtest/write", MOSQ_ACL_WRITE, true},
+				{"rwtest/write", MOSQ_ACL_SUBSCRIBE, false},
+				{"rwtest/sub", MOSQ_ACL_READ, false},
+				{"rwtest/sub", MOSQ_ACL_WRITE, false},
+				{"rwtest/sub", MOSQ_ACL_SUBSCRIBE, true},
+			} {
+				ok, err := sqlite.CheckAcl(username, tc.topic, clientID, tc.acc)
+				So(err, ShouldBeNil)
+				So(ok, ShouldEqual, tc.want)
+			}
+		})
+
 		//Now check against patterns.
 
 		_, err = sqlite.DB.Exec(aclQuery, userID, userPattern, MOSQ_ACL_READ)
@@ -263,7 +293,7 @@ func TestMemorySqlite(t *testing.T) {
 	authOpts["sqlite_source"] = "memory"
 	authOpts["sqlite_userquery"] = "SELECT password_hash FROM test_user WHERE username = ? limit 1"
 	authOpts["sqlite_superquery"] = "select count(*) from test_user where username = ? and is_admin = 1"
-	authOpts["sqlite_aclquery"] = "SELECT test_acl.topic FROM test_acl, test_user WHERE test_user.username = ? AND test_acl.test_user_id = test_user.id AND rw >= ?"
+	authOpts["sqlite_aclquery"] = "SELECT test_acl.topic FROM test_acl, test_user WHERE test_user.username = ? AND test_acl.test_user_id = test_user.id AND (rw & CASE ? WHEN 1 THEN 1 WHEN 2 THEN 2 WHEN 4 THEN 5 ELSE 0 END) <> 0"
 
 	Convey("Given valid params NewSqlite should return a Sqlite backend instance", t, func() {
 		sqlite, err := NewSqlite(authOpts, log.DebugLevel, hashing.NewHasher(authOpts, "sqlite"))
@@ -371,6 +401,36 @@ func TestMemorySqlite(t *testing.T) {
 			So(tt1, ShouldBeFalse)
 			So(tt2, ShouldBeFalse)
 
+		})
+
+		//Single-bit rows: read (1), write (2) and subscribe (4) only grant what the bit mask allows.
+		_, err = sqlite.DB.Exec(aclQuery, userID, "rwtest/read", MOSQ_ACL_READ)
+		So(err, ShouldBeNil)
+		_, err = sqlite.DB.Exec(aclQuery, userID, "rwtest/write", MOSQ_ACL_WRITE)
+		So(err, ShouldBeNil)
+		_, err = sqlite.DB.Exec(aclQuery, userID, "rwtest/sub", MOSQ_ACL_SUBSCRIBE)
+		So(err, ShouldBeNil)
+
+		Convey("Given rows with a single rw bit, only the matching access types should pass", func() {
+			for _, tc := range []struct {
+				topic string
+				acc   int32
+				want  bool
+			}{
+				{"rwtest/read", MOSQ_ACL_READ, true},
+				{"rwtest/read", MOSQ_ACL_WRITE, false},
+				{"rwtest/read", MOSQ_ACL_SUBSCRIBE, true},
+				{"rwtest/write", MOSQ_ACL_READ, false},
+				{"rwtest/write", MOSQ_ACL_WRITE, true},
+				{"rwtest/write", MOSQ_ACL_SUBSCRIBE, false},
+				{"rwtest/sub", MOSQ_ACL_READ, false},
+				{"rwtest/sub", MOSQ_ACL_WRITE, false},
+				{"rwtest/sub", MOSQ_ACL_SUBSCRIBE, true},
+			} {
+				ok, err := sqlite.CheckAcl(username, tc.topic, clientID, tc.acc)
+				So(err, ShouldBeNil)
+				So(ok, ShouldEqual, tc.want)
+			}
 		})
 
 		//Now check against patterns.
