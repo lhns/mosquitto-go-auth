@@ -41,10 +41,9 @@ func TestExpirationWithoutJitter(t *testing.T) {
 }
 
 func TestGoStore(t *testing.T) {
-    t.Skip("Skipping flaky test")
-
-	authExpiration := 100 * time.Millisecond
-	aclExpiration := 100 * time.Millisecond
+	// Wide margins: timers on some systems have a resolution of about 16 ms.
+	authExpiration := 300 * time.Millisecond
+	aclExpiration := 300 * time.Millisecond
 	authJitter := 10 * time.Millisecond
 	aclJitter := 10 * time.Millisecond
 	refreshExpiration := false
@@ -75,7 +74,7 @@ func TestGoStore(t *testing.T) {
 	assert.True(t, granted)
 
 	// Wait for it to expire.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(400 * time.Millisecond)
 
 	present, granted = store.CheckAuthRecord(ctx, username, password, "client")
 
@@ -91,7 +90,7 @@ func TestGoStore(t *testing.T) {
 	assert.True(t, granted)
 
 	// Wait for it to expire.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(400 * time.Millisecond)
 
 	present, granted = store.CheckACLRecord(ctx, username, password, topic, acc)
 
@@ -108,7 +107,7 @@ func TestGoStore(t *testing.T) {
 	assert.False(t, granted)
 
 	// Wait for it to expire.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(400 * time.Millisecond)
 
 	present, granted = store.CheckAuthRecord(ctx, username, password, "client")
 
@@ -124,7 +123,7 @@ func TestGoStore(t *testing.T) {
 	assert.False(t, granted)
 
 	// Wait for it to expire.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(400 * time.Millisecond)
 
 	present, granted = store.CheckACLRecord(ctx, username, password, topic, acc)
 
@@ -132,7 +131,7 @@ func TestGoStore(t *testing.T) {
 	assert.False(t, granted)
 
 	// Check expiration is refreshed.
-	store = NewGoStore(authExpiration, aclExpiration, authExpiration, aclJitter, true)
+	store = NewGoStore(authExpiration, aclExpiration, authJitter, aclJitter, true)
 
 	// Test granted access.
 	err = store.SetAuthRecord(ctx, username, password, "client", "true")
@@ -143,16 +142,17 @@ func TestGoStore(t *testing.T) {
 	assert.True(t, present)
 	assert.True(t, granted)
 
-	// Check again within expiration time.
-	time.Sleep(50 * time.Millisecond)
+	// Check again within expiration time. This hit refreshes the expiration.
+	time.Sleep(150 * time.Millisecond)
 
 	present, granted = store.CheckAuthRecord(ctx, username, password, "client")
 
 	assert.True(t, present)
 	assert.True(t, granted)
 
-	// Expiration should have been refreshed.
-	time.Sleep(65 * time.Millisecond)
+	// 350 ms after the set: without the refresh the record would have expired (at 310 ms at the
+	// latest); refreshed at 150 ms, it lives until 440 ms at the earliest.
+	time.Sleep(200 * time.Millisecond)
 
 	present, granted = store.CheckAuthRecord(ctx, username, password, "client")
 
