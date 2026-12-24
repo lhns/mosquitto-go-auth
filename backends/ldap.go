@@ -168,10 +168,11 @@ func (l *LDAP) closeClient() {
 	}
 }
 
-// search runs a search on the service connection. Result code 50 (insufficientAccessRights)
-// usually means that the server dropped the bind of the service connection without closing it
-// (#184): the search runs once more on a new connection. The error of that second search is
-// returned.
+// search runs a search on the service connection. Some servers (for example lldap after a
+// database outage) forget the bind of a connection but keep it open; every search on it is then
+// refused with insufficientAccessRights (code 50). On that code, search binds a new connection and
+// runs the search once more. A refusal right after a fresh bind means the service account lacks the
+// rights, so that error is returned.
 func (l *LDAP) search(request *ldap.SearchRequest) (*ldap.SearchResult, error) {
 
 	result, err := l.searchOnce(request)

@@ -87,7 +87,7 @@ const serviceBind = fakeServiceDN + "/" + fakeServicePW
 
 // A server that drops the bind of the service connection without closing it answers code 50.
 // The backend closes that connection, binds a new one as the service account and runs the search
-// once more (issue #184).
+// once more.
 func TestLDAPServiceSearchRebindsAfterLostBind(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
