@@ -154,10 +154,45 @@ func (l *LDAP) reconnectLDAP() error {
 			log.Errorf("LDAP cleanup error: %s", closeErr)
 		}
 
+		// No service connection: the next search connects again.
+		l.client = nil
+
 		return err
 	}
 
 	return nil
+}
+
+// search runs a search on the service connection. After a network error the next request
+// reconnects. Result code 50 (insufficientAccessRights) on a search of the service account
+// usually means that the server dropped the bind without closing the connection (#184): the
+// search runs once more on a new connection, bound again. A refusal of the retry is returned.
+func (l *LDAP) search(request *ldap.SearchRequest) (*ldap.SearchResult, error) {
+
+	if l.client == nil {
+		if err := l.reconnectLDAP(); err != nil {
+			return nil, err
+		}
+	}
+
+	result, err := l.client.Search(request)
+
+	if ldapErr, ok := err.(*ldap.Error); ok {
+		switch ldapErr.ResultCode {
+		case ldap.ErrorNetwork:
+			_ = l.reconnectLDAP()
+		case ldap.LDAPResultInsufficientAccessRights:
+			log.Warn("LDAP search refused (code 50): binding the service connection again")
+
+			if rerr := l.reconnectLDAP(); rerr != nil {
+				return nil, err
+			}
+
+			return l.client.Search(request)
+		}
+	}
+
+	return result, err
 }
 
 func (l *LDAP) GetUser(username, password, clientid string) (bool, error) {
@@ -174,17 +209,13 @@ func (l *LDAP) GetUser(username, password, clientid string) (bool, error) {
 		nil,
 	)
 
-	searchResult, err := l.client.Search(searchRequest)
+	searchResult, err := l.search(searchRequest)
 
 	if err != nil {
 		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {
 			log.Debugf("LDAP user search returned no such object (code 32)")
 
 			return false, nil
-		}
-
-		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.ErrorNetwork {
-			_ = l.reconnectLDAP()
 		}
 
 		err = hideToken(l.hideToken, err, username)
@@ -246,17 +277,13 @@ func (l *LDAP) GetSuperuser(username string) (bool, error) {
 		nil,
 	)
 
-	searchResult, err := l.client.Search(searchRequest)
+	searchResult, err := l.search(searchRequest)
 
 	if err != nil {
 		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {
 			log.Debugf("LDAP superuser search returned no such object (code 32)")
 
 			return false, nil
-		}
-
-		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.ErrorNetwork {
-			_ = l.reconnectLDAP()
 		}
 
 		err = hideToken(l.hideToken, err, username)
@@ -308,17 +335,13 @@ func (l *LDAP) CheckAcl(username, topic, clientid string, acc int32) (bool, erro
 		nil,
 	)
 
-	searchResult, err := l.client.Search(searchRequest)
+	searchResult, err := l.search(searchRequest)
 
 	if err != nil {
 		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {
 			log.Debugf("LDAP acl search returned no such object (code 32)")
 
 			return false, nil
-		}
-
-		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.ErrorNetwork {
-			_ = l.reconnectLDAP()
 		}
 
 		err = hideToken(l.hideToken, err, username)
