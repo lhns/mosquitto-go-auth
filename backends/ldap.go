@@ -199,7 +199,9 @@ func (l *LDAP) searchOnce(request *ldap.SearchRequest) (*ldap.SearchResult, erro
 
 	if l.client == nil {
 		if err := l.reconnectLDAP(); err != nil {
-			return nil, err
+			// Wrapped, so that the callers don't take a result code of the service bind (such
+			// as noSuchObject for a deleted bind DN) for an answer to the search.
+			return nil, errors.Wrap(err, "LDAP service connection")
 		}
 	}
 

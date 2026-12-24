@@ -178,3 +178,28 @@ func TestLDAPServiceSearchNetworkErrorReconnectsLater(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 4, srv.dials)
 }
+
+// A failed service bind is an error, also when its result code is noSuchObject: the callers must
+// not take it for a search that found no user, which would be cached as a denial.
+func TestLDAPServiceBindNoSuchObjectIsAnError(t *testing.T) {
+	noSuchObject := ldap.NewError(ldap.LDAPResultNoSuchObject, errors.New("bind DN deleted"))
+	for _, tc := range []struct {
+		name  string
+		check func(l *LDAP) (bool, error)
+	}{
+		{"user", func(l *LDAP) (bool, error) { return l.GetUser("test", "pw", "c") }},
+		{"superuser", func(l *LDAP) (bool, error) { return l.GetSuperuser("test") }},
+		{"acl", func(l *LDAP) (bool, error) { return l.CheckAcl("test", "a/b", "c", 1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &fakeLDAPServer{}
+			l := newFakeLDAP(t, srv)
+			srv.searchErrs = []error{lostBind()}
+			srv.bindErrs = []error{noSuchObject}
+
+			ok, err := tc.check(l)
+			require.Error(t, err)
+			require.False(t, ok)
+		})
+	}
+}
