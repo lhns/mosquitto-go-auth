@@ -33,7 +33,7 @@ func TestLocalPostgresJWT(t *testing.T) {
 		authOpts["jwt_pg_user"] = "go_auth_test"
 		authOpts["jwt_pg_password"] = "go_auth_test"
 		authOpts["jwt_pg_superquery"] = "select count(*) from test_user where username = $1 and is_admin = true"
-		authOpts["jwt_pg_aclquery"] = "SELECT test_acl.topic FROM test_acl, test_user WHERE test_user.username = $1 AND test_acl.test_user_id = test_user.id AND rw >= $2"
+		authOpts["jwt_pg_aclquery"] = "SELECT test_acl.topic FROM test_acl, test_user WHERE test_user.username = $1 AND test_acl.test_user_id = test_user.id AND (rw & CASE $2::int WHEN 1 THEN 1 WHEN 2 THEN 2 WHEN 4 THEN 5 ELSE 0 END) <> 0"
 
 		// Set regular PG options just to create a PG instance and create the records.
 
@@ -153,6 +153,36 @@ func TestLocalPostgresJWT(t *testing.T) {
 
 			})
 
+			//Single-bit rows: read (1), write (2) and subscribe (4) only grant what the bit mask allows.
+			err = db.DB.Get(&aclID, aclQuery, userID, "rwtest/read", MOSQ_ACL_READ)
+			So(err, ShouldBeNil)
+			err = db.DB.Get(&aclID, aclQuery, userID, "rwtest/write", MOSQ_ACL_WRITE)
+			So(err, ShouldBeNil)
+			err = db.DB.Get(&aclID, aclQuery, userID, "rwtest/sub", MOSQ_ACL_SUBSCRIBE)
+			So(err, ShouldBeNil)
+
+			Convey("Given rows with a single rw bit, only the matching access types should pass", func() {
+				for _, tc := range []struct {
+					topic string
+					acc   int32
+					want  bool
+				}{
+					{"rwtest/read", MOSQ_ACL_READ, true},
+					{"rwtest/read", MOSQ_ACL_WRITE, false},
+					{"rwtest/read", MOSQ_ACL_SUBSCRIBE, true},
+					{"rwtest/write", MOSQ_ACL_READ, false},
+					{"rwtest/write", MOSQ_ACL_WRITE, true},
+					{"rwtest/write", MOSQ_ACL_SUBSCRIBE, false},
+					{"rwtest/sub", MOSQ_ACL_READ, false},
+					{"rwtest/sub", MOSQ_ACL_WRITE, false},
+					{"rwtest/sub", MOSQ_ACL_SUBSCRIBE, true},
+				} {
+					ok, err := jwt.CheckAcl(token, tc.topic, clientID, tc.acc)
+					So(err, ShouldBeNil)
+					So(ok, ShouldEqual, tc.want)
+				}
+			})
+
 			//Now insert single level topic to check against.
 
 			err = db.DB.Get(&aclID, aclQuery, userID, singleLevelACL, MOSQ_ACL_READ)
@@ -234,7 +264,7 @@ func TestLocalMysqlJWT(t *testing.T) {
 		authOpts["jwt_mysql_password"] = "go_auth_test"
 		authOpts["jwt_mysql_allow_native_passwords"] = "true"
 		authOpts["jwt_mysql_superquery"] = "select count(*) from test_user where username = ? and is_admin = true"
-		authOpts["jwt_mysql_aclquery"] = "SELECT test_acl.topic FROM test_acl, test_user WHERE test_user.username = ? AND test_acl.test_user_id = test_user.id AND rw >= ?"
+		authOpts["jwt_mysql_aclquery"] = "SELECT test_acl.topic FROM test_acl, test_user WHERE test_user.username = ? AND test_acl.test_user_id = test_user.id AND (rw & CASE ? WHEN 1 THEN 1 WHEN 2 THEN 2 WHEN 4 THEN 5 ELSE 0 END) <> 0"
 
 		// Set options for our MySQL instance used to create test records.
 		mysqlAuthOpts := make(map[string]string)
@@ -355,6 +385,36 @@ func TestLocalMysqlJWT(t *testing.T) {
 				So(tt1, ShouldBeFalse)
 				So(tt2, ShouldBeFalse)
 
+			})
+
+			//Single-bit rows: read (1), write (2) and subscribe (4) only grant what the bit mask allows.
+			_, err = db.DB.Exec(aclQuery, userID, "rwtest/read", MOSQ_ACL_READ)
+			So(err, ShouldBeNil)
+			_, err = db.DB.Exec(aclQuery, userID, "rwtest/write", MOSQ_ACL_WRITE)
+			So(err, ShouldBeNil)
+			_, err = db.DB.Exec(aclQuery, userID, "rwtest/sub", MOSQ_ACL_SUBSCRIBE)
+			So(err, ShouldBeNil)
+
+			Convey("Given rows with a single rw bit, only the matching access types should pass", func() {
+				for _, tc := range []struct {
+					topic string
+					acc   int32
+					want  bool
+				}{
+					{"rwtest/read", MOSQ_ACL_READ, true},
+					{"rwtest/read", MOSQ_ACL_WRITE, false},
+					{"rwtest/read", MOSQ_ACL_SUBSCRIBE, true},
+					{"rwtest/write", MOSQ_ACL_READ, false},
+					{"rwtest/write", MOSQ_ACL_WRITE, true},
+					{"rwtest/write", MOSQ_ACL_SUBSCRIBE, false},
+					{"rwtest/sub", MOSQ_ACL_READ, false},
+					{"rwtest/sub", MOSQ_ACL_WRITE, false},
+					{"rwtest/sub", MOSQ_ACL_SUBSCRIBE, true},
+				} {
+					ok, err := jwt.CheckAcl(token, tc.topic, clientID, tc.acc)
+					So(err, ShouldBeNil)
+					So(ok, ShouldEqual, tc.want)
+				}
 			})
 
 			//Now insert single level topic to check against.

@@ -168,6 +168,15 @@ function prepareAndStartOpenLDAP() {
 
 checkIfContainer
 
+cd /app
+export PATH=$PATH:/usr/local/go/bin
+
+# The fast suite runs before any service starts, which proves it needs none. The script has no
+# "set -e", so failures are propagated by hand.
+if [ "$#" -eq 0 ]; then
+    make test || exit 1
+fi
+
 # Copy certificates structure to container so we
 # don't overwrite anything
 mkdir -p /test-files/certificates
@@ -183,16 +192,13 @@ prepareAndStartRedis
 prepareAndStartOpenLDAP
 sudo -u mongodb mongod --config /etc/mongod.conf &
 
+# The service setup changes the directory.
 cd /app
-export PATH=$PATH:/usr/local/go/bin
 
 set -x
 
 if [ "$#" -eq 0 ]; then
-    # Compile and link the default suite (no integration tag) without running it, then run the
-    # integration suite. "make all" writes go-auth.h, which the root package needs. The script has
-    # no "set -e", so && stops at the first failure.
-    make all && go test -race -buildvcs=false -tags test -exec /bin/true ./... && make test-integration
+    make test-integration
 else
     exec "$@"
 fi

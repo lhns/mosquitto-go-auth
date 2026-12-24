@@ -587,10 +587,9 @@ Individual backends have their options described in the sections below.
 
 #### Testing
 
-As of now every backend has proper but really ugly tests in place: they expect services running for each backend, and are also pretty outdated and cumbersome to work with in general.
-This issue captures these concerns and a basic plan to refactor tests: <https://github.com/iegomez/mosquitto-go-auth/issues/67>.
+Each backend has tests, some of which need services (databases, Redis, LDAP, ...). Tests that need services sit behind the `integration` build tag. The refactoring plan is tracked in <https://github.com/iegomez/mosquitto-go-auth/issues/67>.
 
-`make test` runs the default suite. It does not need external services:
+`make test` runs the default suite and builds the custom plugin fixture. It does not need external services, but it needs cgo/gcc and the Mosquitto headers (root package):
 
 ```
 make test
@@ -1563,9 +1562,7 @@ You can build your plugin with:
 
 `go build -buildmode=plugin`
 
-Check the plugin directory for dummy example and makefile. The example has the `customplugin` build tag, so build it with:
-
-`go build -tags customplugin -buildmode=plugin -o plugin.so .`
+Check the plugin directory for a dummy example. `make fixture` builds it to `plugin/plugin.so`.
 
 #### Testing Custom
 

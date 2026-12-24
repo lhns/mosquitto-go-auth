@@ -1,5 +1,3 @@
-//go:build customplugin
-
 package main
 
 import (
@@ -31,6 +29,8 @@ func CheckAcl(username, topic, clientid string, acc int32) (bool, error) {
 func GetName() string {
 	return "Custom plugin"
 }
+
+func main() {}
 
 func Halt() {
 	//Do whatever cleanup is needed.
