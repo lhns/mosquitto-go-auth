@@ -11,6 +11,7 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,11 +104,13 @@ func TestLDAPCACertOptionErrors(t *testing.T) {
 	}
 }
 
-// With an ldap:// URL the option has no effect and the file is not read.
+// With an ldap:// URL the option has no effect: the plugin starts, warns and does not read the file.
 func TestLDAPCACertPlainLDAP(t *testing.T) {
-	called := false
-	_, err := NewLDAPWithFactory(ldapCAOpts("ldap://localhost:389", "/nonexistent.pem"), log.InfoLevel,
-		func(LDAP) (LDAPClient, error) { called = true; return nil, os.ErrNotExist })
-	require.ErrorContains(t, err, "ldap_ca_cert is set, but ldap_url is not an ldaps:// URL")
-	require.False(t, called, "the plugin must not dial")
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+	l, err := NewLDAPWithFactory(ldapCAOpts("ldap://localhost:389", "/nonexistent.pem"), log.WarnLevel,
+		(&fakeLDAPServer{}).factory)
+	require.NoError(t, err)
+	require.Nil(t, l.rootCAs)
+	require.Equal(t, 1, countWarn(hook, "ldap_ca_cert has no effect"))
 }

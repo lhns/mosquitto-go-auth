@@ -2,8 +2,6 @@ package backends
 
 import (
 	"context"
-	"net"
-	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,25 +11,14 @@ import (
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// A request of the http backend and of the jwt remote mode always has a timeout.
+// http_timeout and jwt_http_timeout: 5 seconds by default, 0 means no limit, and a value that is
+// not a number keeps the default.
 func TestHTTPAndJWTTimeoutOptions(t *testing.T) {
-	cases := map[string]time.Duration{"3": 3 * time.Second, "0": 5 * time.Second, "-1": 5 * time.Second, "abc": 5 * time.Second,
-		"2147483647": 2147483647 * time.Second}
-	if strconv.IntSize == 64 {
-		// The timeout is an int. With 64 bits, the duration sets the limit: the largest number of
-		// seconds that a duration holds, and the first one above it. With 32 bits, a larger
-		// value is not a number for the int parser, so it gives the default.
-		cases["9223372036"] = 9223372036 * time.Second
-		cases["9223372037"] = 5 * time.Second
-	} else {
-		cases["2147483648"] = 5 * time.Second
-	}
-	for v, want := range cases {
+	for v, want := range map[string]time.Duration{"3": 3 * time.Second, "0": 0, "abc": 5 * time.Second} {
 		be, err := NewHTTP(map[string]string{
 			"http_host": "h", "http_port": "1", "http_getuser_uri": "/u", "http_aclcheck_uri": "/a", "http_timeout": v,
 		}, log.ErrorLevel, "test")
@@ -78,18 +65,6 @@ func (*slowGRPC) Halt(context.Context, *empty.Empty) (*empty.Empty, error) {
 	return &empty.Empty{}, nil
 }
 
-func startGRPC(t *testing.T, impl gs.AuthServiceServer) (string, string) {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	srv := grpc.NewServer()
-	gs.RegisterAuthServiceServer(srv, impl)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-	host, port, _ := net.SplitHostPort(lis.Addr().String())
-	return host, port
-}
-
 // A gRPC check ends at grpc_timeout_ms.
 func TestGRPCCallTimeout(t *testing.T) {
 	srv := &slowGRPC{}
@@ -114,7 +89,7 @@ func TestGRPCCallTimeout(t *testing.T) {
 		require.Less(t, elapsed, 2*time.Second, "%s: the check waited for the stalled server", name)
 	}
 
-	// The checks log the backend name, so GetName has the same limit.
+	// GetName runs when a backend is registered, so a stalled server must not block it either.
 	start := time.Now()
 	require.Equal(t, "gRPC", be.GetName())
 	elapsed := time.Since(start)
@@ -127,7 +102,7 @@ func TestGRPCTimeoutOption(t *testing.T) {
 	prev := log.GetLevel()
 	log.SetLevel(log.WarnLevel) // NewGRPC does not set the level
 	t.Cleanup(func() { log.SetLevel(prev) })
-	for v, want := range map[string]time.Duration{"": 5 * time.Second, "1500": 1500 * time.Millisecond, "0": 5 * time.Second, "-5": 5 * time.Second, "x": 5 * time.Second,
+	for v, want := range map[string]time.Duration{"": 5 * time.Second, "1500": 1500 * time.Millisecond, "0": 0, "-5": 5 * time.Second, "x": 5 * time.Second,
 		"9223372036854": 9223372036854 * time.Millisecond, "9223372036855": 5 * time.Second} {
 		hook := logtest.NewGlobal()
 		opts := map[string]string{"grpc_host": host, "grpc_port": port}
@@ -137,10 +112,14 @@ func TestGRPCTimeoutOption(t *testing.T) {
 		be, err := NewGRPC(opts, log.WarnLevel)
 		require.NoError(t, err)
 		require.Equal(t, want, be.callTimeout, v)
+		ctx, cancel := be.callContext()
+		_, hasDeadline := ctx.Deadline()
+		cancel()
+		require.Equal(t, want != 0, hasDeadline, v)
 		be.Halt()
 		warned := false
 		for _, e := range hook.AllEntries() {
-			warned = warned || e.Level == log.WarnLevel && e.Message == "option grpc_timeout_ms must be a number of milliseconds above 0 and in the range of a duration, the default (5000) is used"
+			warned = warned || e.Level == log.WarnLevel && e.Message == "option grpc_timeout_ms must be a number of milliseconds (0 for no limit) in the range of a duration, the default (5000) is used"
 		}
 		require.Equal(t, v != "" && want == 5*time.Second, warned, v)
 	}

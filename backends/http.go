@@ -2,15 +2,12 @@ package backends
 
 import (
 	"bytes"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	h "net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
@@ -32,7 +29,6 @@ type HTTP struct {
 	Client        *h.Client
 	CustomHeaders map[string]string
 	hideToken     bool // a jwt backend is configured: the username can be a token
-	redirects     *redirectWarner
 }
 
 type HTTPResponse struct {
@@ -121,7 +117,14 @@ func NewHTTP(authOpts map[string]string, logLevel log.Level, version string) (HT
 		http.VerifyPeer = true
 	}
 
-	http.Timeout = remoteTimeoutSeconds(authOpts, "http_timeout")
+	http.Timeout = 5
+	if timeoutString, ok := authOpts["http_timeout"]; ok {
+		if timeout, err := strconv.Atoi(timeoutString); err == nil {
+			http.Timeout = timeout
+		} else {
+			log.Errorf("unable to parse timeout: %s", err)
+		}
+	}
 
 	for key, value := range authOpts {
 		if strings.HasPrefix(key, "http_header_") && value != "" {
@@ -141,75 +144,13 @@ func NewHTTP(authOpts map[string]string, logLevel log.Level, version string) (HT
 		return http, errors.Errorf("HTTP backend error: missing remote options: %s", missingOpts)
 	}
 
-	roots, err := remoteCAPool("http", http.WithTLS, http.VerifyPeer, authOpts["http_ca_cert"])
+	roots, err := remoteRootCAs("http", http.WithTLS, http.VerifyPeer, authOpts["http_ca_cert"])
 	if err != nil {
 		return http, errors.Errorf("HTTP backend error: %s", err)
 	}
-	follow := parseBoolOption(authOpts, "http_follow_redirects", false)
-	if follow {
-		log.Warn("http_follow_redirects is true: the plugin follows redirects to the same host")
-	}
-	http.Client = newRemoteClient(http.Timeout, http.VerifyPeer, roots, follow, nil)
-	http.redirects = newRedirectWarner("http", follow)
+	http.Client = newRemoteClient(http.Timeout, http.VerifyPeer, roots)
 
 	return http, nil
-}
-
-// remoteCAPool handles the TLS options of a remote backend (opt is the option prefix, "http" or
-// "jwt"). When TLS is on and verifyPeer is false, it logs a warning, and one more when a CA file is
-// set, because the file has no effect. When TLS is on and a CA file is set, the file must hold at
-// least one valid PEM certificate. With verifyPeer true the result is the system pool plus the
-// certificates of the file. It is nil when no CA file is used.
-func remoteCAPool(opt string, withTLS, verifyPeer bool, caPath string) (*x509.CertPool, error) {
-	if !withTLS {
-		return nil, nil
-	}
-	var pool *x509.CertPool
-	if caPath != "" {
-		pem, err := os.ReadFile(caPath)
-		if err != nil {
-			return nil, errors.Errorf("%s_ca_cert: the file cannot be read", opt)
-		}
-		if pool, err = x509.SystemCertPool(); err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, errors.Errorf("%s_ca_cert: the file has no valid PEM certificate", opt)
-		}
-	}
-	if !verifyPeer {
-		log.Warnf("%s_with_tls is true and %s_verify_peer is false: the plugin does not check the server certificate. "+
-			"Set %s_verify_peer to true (and %s_ca_cert for a private CA).", opt, opt, opt, opt)
-		if caPath != "" {
-			log.Warnf("%s_ca_cert has no effect until %s_verify_peer is true", opt, opt)
-		}
-		return nil, nil
-	}
-	return pool, nil
-}
-
-// defaultRemoteTimeout is the timeout of a remote HTTP request in seconds (http_timeout,
-// jwt_http_timeout).
-const defaultRemoteTimeout = 5
-
-// remoteTimeoutSeconds reads a request timeout in seconds. A value that is not a number gives an
-// error log and the default, as before. A value of 0 or less gives a warning and the default: a
-// request must not wait without a limit.
-func remoteTimeoutSeconds(authOpts map[string]string, name string) int {
-	v, ok := authOpts[name]
-	if !ok {
-		return defaultRemoteTimeout
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		log.Errorf("unable to parse timeout: %s", err)
-		return defaultRemoteTimeout
-	}
-	if n <= 0 || time.Duration(n) > time.Duration(1<<63-1)/time.Second {
-		log.Warnf("option %s must be a number of seconds above 0 and in the range of a duration, the default (%d) is used", name, defaultRemoteTimeout)
-		return defaultRemoteTimeout
-	}
-	return n
 }
 
 func (o HTTP) GetUser(username, password, clientid string) (bool, error) {
@@ -226,7 +167,7 @@ func (o HTTP) GetUser(username, password, clientid string) (bool, error) {
 		"clientid": []string{clientid},
 	}
 
-	return o.httpRequest("user", o.UserUri, username, dataMap, urlValues)
+	return o.httpRequest(o.UserUri, username, dataMap, urlValues)
 
 }
 
@@ -244,7 +185,7 @@ func (o HTTP) GetSuperuser(username string) (bool, error) {
 		"username": []string{username},
 	}
 
-	return o.httpRequest("superuser", o.SuperuserUri, username, dataMap, urlValues)
+	return o.httpRequest(o.SuperuserUri, username, dataMap, urlValues)
 
 }
 
@@ -264,11 +205,11 @@ func (o HTTP) CheckAcl(username, topic, clientid string, acc int32) (bool, error
 		"acc":      []string{strconv.Itoa(int(acc))},
 	}
 
-	return o.httpRequest("acl", o.AclUri, username, dataMap, urlValues)
+	return o.httpRequest(o.AclUri, username, dataMap, urlValues)
 
 }
 
-func (o HTTP) httpRequest(check, uri, username string, dataMap map[string]interface{}, urlValues url.Values) (bool, error) {
+func (o HTTP) httpRequest(uri, username string, dataMap map[string]interface{}, urlValues url.Values) (bool, error) {
 
 	// Don't do the request if the client is nil.
 	if o.Client == nil {
@@ -340,11 +281,7 @@ func (o HTTP) httpRequest(check, uri, username string, dataMap map[string]interf
 
 	if status < 200 || status >= 300 {
 		log.Infof("error code: %d", status)
-		o.redirects.check(check, status)
-		if status >= 500 {
-			err = fmt.Errorf("error code: %d", status)
-		}
-		return false, err
+		return false, nil
 	}
 
 	if o.ResponseMode == "text" {

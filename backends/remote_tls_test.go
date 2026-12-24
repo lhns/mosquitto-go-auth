@@ -1,74 +1,17 @@
 package backends
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
-	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
-	"time"
 
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func writeCA(t *testing.T, srv *httptest.Server) string {
-	t.Helper()
-	p := filepath.Join(t.TempDir(), "ca.pem")
-	b := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
-	require.NoError(t, os.WriteFile(p, b, 0o600))
-	return p
-}
-
-// writeOtherCA writes a new self-signed CA certificate that did not sign the
-// test server certificate. (httptest servers all share one certificate.)
-func writeOtherCA(t *testing.T) string {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "other test CA"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageCertSign,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	require.NoError(t, err)
-	p := filepath.Join(t.TempDir(), "other.pem")
-	require.NoError(t, os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
-	return p
-}
-
-func hostPortOf(t *testing.T, srv *httptest.Server) (string, string) {
-	t.Helper()
-	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
-	require.NoError(t, err)
-	return host, port
-}
-
-func countWarn(hook *logtest.Hook, sub string) int {
-	n := 0
-	for _, e := range hook.AllEntries() {
-		if e.Level == log.WarnLevel && strings.Contains(e.Message, sub) {
-			n++
-		}
-	}
-	return n
-}
 
 func TestRemoteTLSOptions(t *testing.T) {
 	// The warning checks need the warn level and a clean hook list, whatever
@@ -87,7 +30,7 @@ func TestRemoteTLSOptions(t *testing.T) {
 	wrongCA := writeOtherCA(t)
 	badPEM := filepath.Join(t.TempDir(), "bad.pem")
 	require.NoError(t, os.WriteFile(badPEM, []byte("not a certificate"), 0o600))
-	host, port := hostPortOf(t, srv)
+	host, port := splitHostPort(t, srv.URL)
 
 	for _, prefix := range []string{"http_", "jwt_"} {
 		// build returns the check function of one backend with the TLS options kv.
@@ -150,7 +93,7 @@ func TestRemoteTLSOptions(t *testing.T) {
 			ok, err := call()
 			assert.NoError(t, err)
 			assert.True(t, ok)
-			assert.Equal(t, 1, countWarn(hook, prefix+"verify_peer is false"))
+			assert.Equal(t, 1, countWarn(hook, "does not check the server certificate"))
 			assert.Equal(t, 0, countWarn(hook, "has no effect"))
 		})
 		t.Run(prefix+"CA with verify off warns, stays unverified", func(t *testing.T) {
@@ -160,15 +103,30 @@ func TestRemoteTLSOptions(t *testing.T) {
 			ok, err := call()
 			assert.NoError(t, err)
 			assert.True(t, ok)
-			assert.Equal(t, 1, countWarn(hook, prefix+"verify_peer is false"))
-			assert.Equal(t, 1, countWarn(hook, prefix+"ca_cert has no effect"))
+			assert.Equal(t, 1, countWarn(hook, "does not check the server certificate"))
+			assert.Equal(t, 1, countWarn(hook, prefix+"ca_cert has no effect: "+prefix+"verify_peer is false"))
+		})
+		t.Run(prefix+"CA with TLS off warns", func(t *testing.T) {
+			hook := logtest.NewGlobal()
+			_, err := build("with_tls", "false", "verify_peer", "true", "ca_cert", ca)
+			require.NoError(t, err)
+			assert.Equal(t, 1, countWarn(hook, prefix+"ca_cert has no effect: "+prefix+"with_tls is false"))
 		})
 		t.Run(prefix+"bad CA file", func(t *testing.T) {
-			for _, p := range []string{filepath.Join(t.TempDir(), "missing.pem"), badPEM} {
+			missing := filepath.Join(t.TempDir(), "missing.pem")
+			// The file would be used: the start fails.
+			for _, p := range []string{missing, badPEM} {
 				_, err := build("verify_peer", "true", "ca_cert", p)
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), prefix+"ca_cert")
 				assert.NotContains(t, err.Error(), "not a certificate")
+			}
+			// The file has no effect (verify_peer false, or no TLS): it is not read, the start works.
+			for _, kv := range [][]string{{"ca_cert", missing}, {"ca_cert", badPEM}, {"with_tls", "false", "verify_peer", "true", "ca_cert", badPEM}} {
+				hook := logtest.NewGlobal()
+				_, err := build(kv...)
+				require.NoError(t, err, kv)
+				assert.Equal(t, 1, countWarn(hook, prefix+"ca_cert has no effect"), kv)
 			}
 		})
 	}

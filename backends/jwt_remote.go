@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"net"
 	h "net/http"
 	"net/url"
 	"regexp"
@@ -32,8 +31,7 @@ type remoteJWTChecker struct {
 
 	options tokenOptions
 
-	client    *h.Client
-	redirects *redirectWarner
+	client *h.Client
 }
 
 type Response struct {
@@ -151,22 +149,20 @@ func NewRemoteJWTChecker(authOpts map[string]string, options tokenOptions, versi
 		return nil, errors.Errorf("JWT backend error: missing remote options: %s", missingOpts)
 	}
 
-	checker.timeout = remoteTimeoutSeconds(authOpts, "jwt_http_timeout")
+	checker.timeout = 5
+	if timeoutString, ok := authOpts["jwt_http_timeout"]; ok {
+		if timeout, err := strconv.Atoi(timeoutString); err == nil {
+			checker.timeout = timeout
+		} else {
+			log.Errorf("unable to parse timeout: %s", err)
+		}
+	}
 
-	roots, err := remoteCAPool("jwt", checker.withTLS, checker.verifyPeer, authOpts["jwt_ca_cert"])
+	roots, err := remoteRootCAs("jwt", checker.withTLS, checker.verifyPeer, authOpts["jwt_ca_cert"])
 	if err != nil {
 		return nil, errors.Errorf("JWT backend error: %s", err)
 	}
-	follow := parseBoolOption(authOpts, "jwt_follow_redirects", false)
-	var hostOK func(*url.URL) bool
-	if follow {
-		log.Warn("jwt_follow_redirects is true: the plugin follows redirects to the same host or to an allowed host")
-		if checker.host == "" {
-			hostOK = checker.redirectHostOK
-		}
-	}
-	checker.client = newRemoteClient(checker.timeout, checker.verifyPeer, roots, follow, hostOK)
-	checker.redirects = newRedirectWarner("jwt", follow)
+	checker.client = newRemoteClient(checker.timeout, checker.verifyPeer, roots)
 
 	return checker, nil
 }
@@ -192,7 +188,7 @@ func (o *remoteJWTChecker) GetUser(token string) (bool, error) {
 		}
 	}
 
-	return o.jwtRequest("user", o.userUri, token, dataMap, urlValues)
+	return o.jwtRequest(o.userUri, token, dataMap, urlValues)
 }
 
 func (o *remoteJWTChecker) GetSuperuser(token string) (bool, error) {
@@ -219,7 +215,7 @@ func (o *remoteJWTChecker) GetSuperuser(token string) (bool, error) {
 		}
 	}
 
-	return o.jwtRequest("superuser", o.superuserUri, token, dataMap, urlValues)
+	return o.jwtRequest(o.superuserUri, token, dataMap, urlValues)
 }
 
 func (o *remoteJWTChecker) CheckAcl(token, topic, clientid string, acc int32) (bool, error) {
@@ -247,14 +243,14 @@ func (o *remoteJWTChecker) CheckAcl(token, topic, clientid string, acc int32) (b
 		urlValues.Add("username", username)
 	}
 
-	return o.jwtRequest("acl", o.aclUri, token, dataMap, urlValues)
+	return o.jwtRequest(o.aclUri, token, dataMap, urlValues)
 }
 
 func (o *remoteJWTChecker) Halt() {
 	// NO-OP
 }
 
-func (o *remoteJWTChecker) jwtRequest(check, uri, token string, dataMap map[string]interface{}, urlValues url.Values) (bool, error) {
+func (o *remoteJWTChecker) jwtRequest(uri, token string, dataMap map[string]interface{}, urlValues url.Values) (bool, error) {
 
 	// Don't do the request if the client is nil.
 	if o.client == nil {
@@ -324,11 +320,7 @@ func (o *remoteJWTChecker) jwtRequest(check, uri, token string, dataMap map[stri
 
 	if status < 200 || status >= 300 {
 		log.Infof("error code: %d", status)
-		o.redirects.check(check, status)
-		if status >= 500 {
-			err = fmt.Errorf("error code: %d", status)
-		}
-		return false, err
+		return false, nil
 	}
 
 	if o.responseMode == "text" {
@@ -384,45 +376,6 @@ func (o *remoteJWTChecker) getHost(token string) (string, error) {
 	}
 
 	return iss, nil
-}
-
-// redirectHostOK tells if a followed redirect may go to u, when the issuer selects the host. It
-// compares the effective host and port. An allowlist entry without a port means jwt_port (as for an
-// issuer), or the default port of the request scheme when jwt_port is empty. A destination without
-// a port means the default port of its scheme. With "*" any host is accepted, as for an issuer.
-func (o *remoteJWTChecker) redirectHostOK(u *url.URL) bool {
-	if len(o.hostWhitelist) == 1 && o.hostWhitelist[0] == whitelistMagicForAnyHost {
-		return true
-	}
-	destPort := u.Port()
-	if destPort == "" {
-		destPort = defaultPort(u.Scheme)
-	}
-	entryPort := o.port
-	if entryPort == "" {
-		scheme := "http"
-		if o.withTLS {
-			scheme = "https"
-		}
-		entryPort = defaultPort(scheme)
-	}
-	for _, e := range o.hostWhitelist {
-		host, port, err := net.SplitHostPort(e)
-		if err != nil {
-			host, port = e, entryPort
-		}
-		if strings.EqualFold(host, u.Hostname()) && port == destPort {
-			return true
-		}
-	}
-	return false
-}
-
-func defaultPort(scheme string) string {
-	if scheme == "https" {
-		return "443"
-	}
-	return "80"
 }
 
 func (o *remoteJWTChecker) isHostWhitelisted(host string) bool {

@@ -138,7 +138,7 @@ func TestGRPC(t *testing.T) {
 		Convey("given a correct host grpc backend should be able to initialize", func(c C) {
 			g, err := NewGRPC(authOpts, log.DebugLevel)
 			c.So(err, ShouldBeNil)
-			So(g.timeout, ShouldEqual, 100)
+			So(g.dialTimeoutMs, ShouldEqual, 100)
 
 			Convey("given incorrect credentials user should not be authenticated", func(c C) {
 

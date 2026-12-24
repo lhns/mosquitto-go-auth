@@ -8,30 +8,16 @@ import (
 	"github.com/iegomez/mosquitto-go-auth/backends/topics"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
-	"io"
 	"math"
 	"net"
-	"net/url"
-	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
-// ldapDefaultTimeout bounds the connect and the wait for the response of each bind and each search
+// defaultLDAPTimeout bounds the connect and the wait for the response of each bind and each search
 // (ldap_timeout, in seconds).
-const ldapDefaultTimeout = 10 * time.Second
-
-var errLDAPHalted = errors.New("LDAP backend is halted")
-
-// ldapState is owned by pointer: a copy of LDAP (the factory gets one) never copies the lock.
-// mu serializes the use of the shared service connection, its reconnect and Halt.
-type ldapState struct {
-	mu     sync.Mutex
-	client LDAPClient
-	halted bool
-}
+const defaultLDAPTimeout = 10 * time.Second
 
 type LDAPClientFactory func(LDAP) (LDAPClient, error)
 
@@ -43,9 +29,8 @@ type LDAPClient interface {
 
 type LDAP struct {
 	factory                  LDAPClientFactory
-	state                    *ldapState
-	Timeout                  time.Duration // each bind and each search, 0: no limit
-	DialTimeout              time.Duration // the connect, 0: no limit
+	client                   LDAPClient
+	Timeout                  time.Duration // the connect and each bind and search, 0: no limit
 	Url                      string
 	UserDN                   string
 	GroupDN                  string
@@ -63,9 +48,13 @@ type LDAP struct {
 func NewLDAP(authOpts map[string]string, logLevel log.Level) (*LDAP, error) {
 
 	l, err := NewLDAPWithFactory(authOpts, logLevel, func(l LDAP) (LDAPClient, error) {
-		// The TLS options (ldap_ca_cert) and the dial timeout (ldap_timeout). The dialer is always
-		// set: without it, go-ldap uses its own limit of 60 seconds, also for ldap_timeout 0.
-		opts := append(ldapDialOpts(l), ldap.DialWithDialer(&net.Dialer{Timeout: l.DialTimeout}))
+		// The dialer is always set: without it, go-ldap uses its own connect limit of 60 seconds,
+		// also for ldap_timeout 0.
+		opts := []ldap.DialOpt{ldap.DialWithDialer(&net.Dialer{Timeout: l.Timeout})}
+		if l.rootCAs != nil {
+			// ldap_ca_cert. The server name for the certificate check comes from the dialed address.
+			opts = append(opts, ldap.DialWithTLSConfig(&tls.Config{RootCAs: l.rootCAs}))
+		}
 		conn, err := ldap.DialURL(l.Url, opts...)
 		if err != nil {
 			// Return a nil interface, not a nil *ldap.Conn.
@@ -78,36 +67,6 @@ func NewLDAP(authOpts map[string]string, logLevel log.Level) (*LDAP, error) {
 	return l, err
 }
 
-// ldapDialOpts returns the dial options for the connection to the server.
-// With ldap_ca_cert, an ldaps:// connection trusts the system CAs and the CAs in that file.
-func ldapDialOpts(l LDAP) []ldap.DialOpt {
-	if l.rootCAs == nil {
-		return nil
-	}
-	u, err := url.Parse(l.Url)
-	if err != nil {
-		return nil
-	}
-	return []ldap.DialOpt{ldap.DialWithTLSConfig(&tls.Config{ServerName: u.Hostname(), RootCAs: l.rootCAs})}
-}
-
-// loadLDAPRootCAs reads ldap_ca_cert: a PEM file with CA certificates. It returns the system pool
-// with these certificates added.
-func loadLDAPRootCAs(path string) (*x509.CertPool, error) {
-	pem, err := os.ReadFile(path)
-	if err != nil {
-		return nil, errors.New("LDAP backend error: ldap_ca_cert: the file cannot be read")
-	}
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
-	}
-	if !pool.AppendCertsFromPEM(pem) {
-		return nil, errors.New("LDAP backend error: ldap_ca_cert: the file has no PEM certificate")
-	}
-	return pool, nil
-}
-
 func NewLDAPWithFactory(authOpts map[string]string, logLevel log.Level, ldapClientFactory LDAPClientFactory) (*LDAP, error) {
 
 	log.SetLevel(logLevel)
@@ -117,9 +76,7 @@ func NewLDAPWithFactory(authOpts map[string]string, logLevel log.Level, ldapClie
 
 	var l = LDAP{
 		factory:                  ldapClientFactory,
-		state:                    &ldapState{},
-		Timeout:                  ldapDefaultTimeout,
-		DialTimeout:              ldapDefaultTimeout,
+		Timeout:                  defaultLDAPTimeout,
 		Url:                      "ldap://localhost:389",
 		GroupDN:                  "",
 		GroupFilter:              "(member=%s)",
@@ -133,15 +90,16 @@ func NewLDAPWithFactory(authOpts map[string]string, logLevel log.Level, ldapClie
 	}
 
 	if caPath := authOpts["ldap_ca_cert"]; caPath != "" {
-		if !strings.HasPrefix(strings.ToLower(l.Url), "ldaps://") {
-			// There is no StartTLS: with another URL the passwords would go in plaintext.
-			return &l, errors.New("LDAP backend error: ldap_ca_cert is set, but ldap_url is not an ldaps:// URL")
+		if strings.HasPrefix(strings.ToLower(l.Url), "ldaps://") {
+			pool, err := loadCAPool(caPath)
+			if err != nil {
+				return &l, errors.Wrap(err, "LDAP backend error: ldap_ca_cert")
+			}
+			l.rootCAs = pool
+		} else {
+			// There is no StartTLS: with another URL the passwords go in plaintext.
+			warnNoEffect("ldap_ca_cert", "ldap_url is not an ldaps:// URL, so the connection is not encrypted")
 		}
-		pool, err := loadLDAPRootCAs(caPath)
-		if err != nil {
-			return &l, err
-		}
-		l.rootCAs = pool
 	}
 
 	if baseDN, ok := authOpts["ldap_user_dn"]; ok {
@@ -197,9 +155,8 @@ func NewLDAPWithFactory(authOpts map[string]string, logLevel log.Level, ldapClie
 	if v, ok := authOpts["ldap_timeout"]; ok {
 		if secs, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && secs >= 0 && secs <= math.MaxInt64/int64(time.Second) {
 			l.Timeout = time.Duration(secs) * time.Second
-			l.DialTimeout = l.Timeout
 		} else {
-			log.Warnf("option ldap_timeout must be a number of seconds (0 or more) in the range of a duration, the default (%d) is used", int(ldapDefaultTimeout/time.Second))
+			log.Warnf("option ldap_timeout must be a number of seconds (0 or more) in the range of a duration, the default (%d) is used", int(defaultLDAPTimeout/time.Second))
 		}
 	}
 
@@ -209,45 +166,18 @@ func NewLDAPWithFactory(authOpts map[string]string, logLevel log.Level, ldapClie
 	}
 
 	// Connect to the LDAP server and bind with the provided credentials.
-	l.state.mu.Lock()
-	err := l.connectLocked()
-	l.state.mu.Unlock()
+	err := l.connect()
 
 	return &l, err
 }
 
-// factoryConfig is the copy of the backend that the factory gets. It has no live state.
-func (l *LDAP) factoryConfig() LDAP {
-	c := *l
-	c.state = nil
-
-	return c
-}
-
-// closeLocked closes the service connection. The caller holds state.mu.
-func (l *LDAP) closeLocked() {
-	if l.state.client != nil {
-		if err := l.state.client.Close(); err != nil {
-			log.Errorf("LDAP cleanup error: %s", err)
-		}
-
-		l.state.client = nil
-	}
-}
-
-// connectLocked replaces the service connection with a new one bound as the service account.
-// The caller holds state.mu. After an error there is no service connection.
-func (l *LDAP) connectLocked() error {
-
-	if l.state.client != nil {
-		log.Debugf("Reconnecting to LDAP server")
-
-		l.closeLocked()
-	}
+// connect opens the service connection and binds it as ldap_bind_dn. It is called when there
+// is no service connection, and after an error there still is none.
+func (l *LDAP) connect() error {
 
 	log.Debugf("Connecting to LDAP server at %s", l.Url)
 
-	ldapClient, err := l.factory(l.factoryConfig())
+	ldapClient, err := l.factory(*l)
 
 	if err != nil {
 		log.Errorf("LDAP connection error: %s", err)
@@ -267,108 +197,128 @@ func (l *LDAP) connectLocked() error {
 		return err
 	}
 
-	l.state.client = ldapClient
+	l.client = ldapClient
 
 	return nil
 }
 
-// isLDAPNetworkError tells a failed or closed connection (also a plain socket error that
-// go-ldap does not wrap) from an answer of the server.
-func isLDAPNetworkError(err error) bool {
-	var ldapErr *ldap.Error
-	if errors.As(err, &ldapErr) {
-		return ldapErr.ResultCode == ldap.ErrorNetwork
+// bindRefusalCode tells whether the error of a user bind refuses the login, and returns the result
+// code. That is a wrong user or password, but also a refusal such as a locked account or a
+// password policy (constraintViolation, inappropriateAuthentication, insufficientAccessRights).
+// busy, unavailable and unwillingToPerform are not a refusal: a short directory problem must not
+// cache a denial. Any other error (a network error) is not a decision either: GetUser returns it.
+func bindRefusalCode(err error) (code uint16, refused bool) {
+	code, ok := ldapResultCode(err)
+	if !ok {
+		return 0, false
 	}
 
-	var netErr net.Error
-
-	// go-ldap v3 builds a failed write as a plain error with fmt.Errorf("unable to send request: %s"),
-	// so the cause is lost and the connection is not always closing yet. Only the prefix is left.
-	return errors.As(err, &netErr) ||
-		strings.HasPrefix(err.Error(), "unable to send request: ") ||
-		errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, net.ErrClosed)
-}
-
-// isClosing tells if the client is a connection that the library closed. go-ldap returns some
-// transport failures (for example "unable to read LDAP response packet") as plain errors.
-func isClosing(c LDAPClient) bool {
-	cc, ok := c.(interface{ IsClosing() bool })
-	return ok && cc.IsClosing()
-}
-
-// isLDAPCredentialError is true for a result of the user bind that refuses the login: a wrong
-// user or password, but also a refusal such as a locked account or a password policy
-// (constraintViolation, inappropriateAuthentication, insufficientAccessRights). busy,
-// unavailable and unwillingToPerform stay errors: a short directory problem must not cache a
-// denial. Any other error is not a decision: GetUser returns it, so that nothing caches a denial.
-func isLDAPCredentialError(err error) bool {
-	var ldapErr *ldap.Error
-	if !errors.As(err, &ldapErr) {
-		return false
-	}
-
-	switch ldapErr.ResultCode {
+	switch code {
 	case ldap.LDAPResultInvalidCredentials, ldap.LDAPResultNoSuchObject, ldap.LDAPResultInvalidDNSyntax, ldap.ErrorEmptyPassword,
 		ldap.LDAPResultConstraintViolation, ldap.LDAPResultInappropriateAuthentication, ldap.LDAPResultInsufficientAccessRights:
-		return true
+		return code, true
 	}
 
-	return false
+	return 0, false
 }
 
-// checkNotHalted fails closed after Halt. Each request calls it first, before any shortcut.
-func (l *LDAP) checkNotHalted() error {
-	l.state.mu.Lock()
-	defer l.state.mu.Unlock()
-
-	if l.state.halted {
-		return errLDAPHalted
+// ldapResultCode returns the result code of the *ldap.Error in err. ok is false if there is none.
+func ldapResultCode(err error) (code uint16, ok bool) {
+	var ldapErr *ldap.Error
+	if errors.As(err, &ldapErr) {
+		return ldapErr.ResultCode, true
 	}
 
-	return nil
+	return 0, false
 }
 
-// search runs one search on the service connection. Searches, reconnects and Halt run one at a
-// time. After a network error the connection is replaced once and the search runs again.
+// searchEntries runs a search on the service connection and returns its entries. kind names the
+// check in the logs. A noSuchObject answer is no match: no entries and no error. Any other error
+// is returned (without the username if a jwt backend is configured), so that nothing caches a
+// denial for it.
+func (l *LDAP) searchEntries(kind string, request *ldap.SearchRequest, username string) ([]*ldap.Entry, error) {
+
+	result, err := l.searchWithRebind(request)
+
+	if err != nil {
+		if code, _ := ldapResultCode(err); code == ldap.LDAPResultNoSuchObject {
+			log.Debugf("LDAP %s search returned no such object (code 32)", kind)
+
+			return nil, nil
+		}
+
+		err = hideToken(l.hideToken, err, username)
+		log.Errorf("LDAP %s search error: %s", kind, err)
+
+		return nil, err
+	}
+
+	return result.Entries, nil
+}
+
+// disconnect closes the service connection, if there is one.
+func (l *LDAP) disconnect() {
+
+	if l.client != nil {
+		err := l.client.Close()
+
+		if err != nil {
+			log.Errorf("LDAP cleanup error: %s", err)
+		}
+
+		l.client = nil
+	}
+}
+
+// searchWithRebind runs a search on the service connection. Some servers (for example lldap
+// after a database outage) forget the bind of a connection but keep it open; every search on it
+// is then refused with insufficientAccessRights (code 50). On that code, it binds a new
+// connection and runs the search once more. A refusal right after a fresh bind means that the
+// service account lacks the rights, so that error is returned.
+func (l *LDAP) searchWithRebind(request *ldap.SearchRequest) (*ldap.SearchResult, error) {
+
+	result, err := l.search(request)
+
+	if code, _ := ldapResultCode(err); code == ldap.LDAPResultInsufficientAccessRights {
+		log.Warn("LDAP search refused (code 50): binding the service connection again")
+
+		l.disconnect()
+
+		return l.search(request)
+	}
+
+	return result, err
+}
+
+// search runs one search on the service connection, connecting first if there is none. An error
+// that is not an answer of the server (a network error, a timeout, a closed or broken connection:
+// go-ldap reports these as ErrorNetwork or as plain errors) closes the connection, so that the
+// next request connects again. The search is not repeated: go-ldap reports a response timeout as
+// ErrorNetwork too, and a repeat would double the wait on a slow server. The checks call
+// searchWithRebind instead.
 func (l *LDAP) search(request *ldap.SearchRequest) (*ldap.SearchResult, error) {
 
-	l.state.mu.Lock()
-	defer l.state.mu.Unlock()
-
-	if l.state.halted {
-		return nil, errLDAPHalted
-	}
-
-	// A failed reconnect leaves no connection: connect again with the next request.
-	if l.state.client == nil {
-		if err := l.connectLocked(); err != nil {
-			return nil, err
+	if l.client == nil {
+		if err := l.connect(); err != nil {
+			// A new error that does not unwrap to the *ldap.Error: the callers must not take a
+			// result code of the service bind (such as noSuchObject for a deleted bind DN) for
+			// an answer to the search.
+			return nil, errors.Errorf("LDAP service connection: %s", err)
 		}
 	}
 
-	result, err := l.state.client.Search(request)
+	result, err := l.client.Search(request)
 
-	if err != nil && (isLDAPNetworkError(err) || isClosing(l.state.client)) {
-		// The error text can hold the username, so the callers log it (redacted).
-		log.Warn("LDAP search failed on the network: reconnecting and trying again")
-
-		if rerr := l.connectLocked(); rerr != nil {
-			return nil, err
+	if err != nil {
+		if code, ok := ldapResultCode(err); !ok || code == ldap.ErrorNetwork {
+			l.disconnect()
 		}
-
-		return l.state.client.Search(request)
 	}
 
 	return result, err
 }
 
 func (l *LDAP) GetUser(username, password, clientid string) (bool, error) {
-
-	if err := l.checkNotHalted(); err != nil {
-		return false, err
-	}
 
 	searchRequest := ldap.NewSearchRequest(
 		l.UserDN,
@@ -382,29 +332,21 @@ func (l *LDAP) GetUser(username, password, clientid string) (bool, error) {
 		nil,
 	)
 
-	searchResult, err := l.search(searchRequest)
+	entries, err := l.searchEntries("user", searchRequest, username)
 
 	if err != nil {
-		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {
-			log.Debugf("LDAP user search returned no such object (code 32)")
-
-			return false, nil
-		}
-
-		err = hideToken(l.hideToken, err, username)
-		log.Errorf("LDAP user search error: %s", err)
 		return false, err
 	}
 
-	if len(searchResult.Entries) != 1 {
-		log.Debugf("LDAP user search returned %d entries", len(searchResult.Entries))
+	if len(entries) != 1 {
+		log.Debugf("LDAP user search returned %d entries", len(entries))
 
 		return false, nil
 	}
 
-	userDN := searchResult.Entries[0].DN
+	userDN := entries[0].DN
 
-	userLdapClient, err := l.factory(l.factoryConfig())
+	userLdapClient, err := l.factory(*l)
 
 	if err != nil {
 		log.Errorf("LDAP user connection error: %s", err)
@@ -426,8 +368,9 @@ func (l *LDAP) GetUser(username, password, clientid string) (bool, error) {
 		// Classify first: hideToken can replace the *ldap.Error and lose its result code.
 		// Only a refusal is a denial. Any other error (a network error, also a plain one) is
 		// returned, so that nothing caches a denial for it.
-		if isLDAPCredentialError(err) {
-			log.Debugf("LDAP user bind refused")
+		if code, refused := bindRefusalCode(err); refused {
+			// Log the result code name only: the diagnostic message of the server may echo the DN.
+			log.Debugf("LDAP user bind refused: %s", ldap.LDAPResultCodeMap[code])
 
 			return false, nil
 		}
@@ -442,10 +385,6 @@ func (l *LDAP) GetUser(username, password, clientid string) (bool, error) {
 }
 
 func (l *LDAP) GetSuperuser(username string) (bool, error) {
-
-	if err := l.checkNotHalted(); err != nil {
-		return false, err
-	}
 
 	//If there's no superuser filter, return false.
 	if l.SuperuserFilter == "" {
@@ -464,22 +403,14 @@ func (l *LDAP) GetSuperuser(username string) (bool, error) {
 		nil,
 	)
 
-	searchResult, err := l.search(searchRequest)
+	entries, err := l.searchEntries("superuser", searchRequest, username)
 
 	if err != nil {
-		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {
-			log.Debugf("LDAP superuser search returned no such object (code 32)")
-
-			return false, nil
-		}
-
-		err = hideToken(l.hideToken, err, username)
-		log.Errorf("LDAP superuser search error: %s", err)
 		return false, err
 	}
 
-	if len(searchResult.Entries) != 1 {
-		log.Debugf("LDAP superuser search returned %d entries", len(searchResult.Entries))
+	if len(entries) != 1 {
+		log.Debugf("LDAP superuser search returned %d entries", len(entries))
 
 		return false, err
 	}
@@ -488,10 +419,6 @@ func (l *LDAP) GetSuperuser(username string) (bool, error) {
 }
 
 func (l *LDAP) CheckAcl(username, topic, clientid string, acc int32) (bool, error) {
-
-	if err := l.checkNotHalted(); err != nil {
-		return false, err
-	}
 
 	attributes := []string{}
 
@@ -526,26 +453,18 @@ func (l *LDAP) CheckAcl(username, topic, clientid string, acc int32) (bool, erro
 		nil,
 	)
 
-	searchResult, err := l.search(searchRequest)
+	entries, err := l.searchEntries("acl", searchRequest, username)
 
 	if err != nil {
-		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {
-			log.Debugf("LDAP acl search returned no such object (code 32)")
-
-			return false, nil
-		}
-
-		err = hideToken(l.hideToken, err, username)
-		log.Errorf("LDAP acl search error: %s", err)
 		return false, err
 	}
 
-	if len(searchResult.Entries) == 0 {
+	if len(entries) == 0 {
 		log.Debugf("LDAP acl search returned no entries")
 	}
 
 	// Iterate through the results and check for topic access
-	for _, entry := range searchResult.Entries {
+	for _, entry := range entries {
 		// If there is an acc attribute, check if the access level matches.
 		if l.AclAccAttribute != "" {
 			accessStr := entry.GetAttributeValue(l.AclAccAttribute)
@@ -589,13 +508,7 @@ func (l *LDAP) GetName() string {
 	return "LDAP"
 }
 
-// Halt waits for the request that uses the service connection, closes it and stops the backend.
-// Later requests fail with an error. It is safe to call more than once.
+// Halt closes the ldap connection.
 func (l *LDAP) Halt() {
-
-	l.state.mu.Lock()
-	defer l.state.mu.Unlock()
-
-	l.state.halted = true
-	l.closeLocked()
+	l.disconnect()
 }
