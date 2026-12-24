@@ -9,45 +9,51 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeLDAPConn answers searches from a script. Each connection made by the factory shares it.
-type fakeLDAPConn struct {
-	srv *fakeLDAPServer
-}
+const (
+	fakeServiceDN = "uid=mosquitto,ou=people,dc=example,dc=com"
+	fakeServicePW = "secret"
+	fakeUserDN    = "uid=test,ou=people,dc=example,dc=com"
+)
 
+// fakeLDAPServer scripts the answers of all connections that the factory opens.
 type fakeLDAPServer struct {
 	dials    int
-	binds    int
+	closes   int
 	searches int
-	// searchErrs are returned by the first searches, in order; later searches succeed.
+	binds    []string // "dn/password" of each bind, in order
+	// dialErrs, bindErrs and searchErrs are returned by the first calls, in order (nil: success).
+	dialErrs   []error
+	bindErrs   []error
 	searchErrs []error
-	// bindErrs are returned by the binds of the service account, in order (nil: success).
-	bindErrs []error
 }
 
-func (c *fakeLDAPConn) Close() error { return nil }
-
-func (c *fakeLDAPConn) Bind(username, password string) error {
-	s := c.srv
-	s.binds++
-	if len(s.bindErrs) > 0 {
-		err := s.bindErrs[0]
-		s.bindErrs = s.bindErrs[1:]
-		return err
+func nextErr(errs *[]error) error {
+	if len(*errs) == 0 {
+		return nil
 	}
+	err := (*errs)[0]
+	*errs = (*errs)[1:]
+	return err
+}
+
+type fakeLDAPConn struct{ srv *fakeLDAPServer }
+
+func (c *fakeLDAPConn) Close() error {
+	c.srv.closes++
 	return nil
 }
 
+func (c *fakeLDAPConn) Bind(username, password string) error {
+	c.srv.binds = append(c.srv.binds, username+"/"+password)
+	return nextErr(&c.srv.bindErrs)
+}
+
 func (c *fakeLDAPConn) Search(*ldap.SearchRequest) (*ldap.SearchResult, error) {
-	s := c.srv
-	s.searches++
-	if len(s.searchErrs) > 0 {
-		err := s.searchErrs[0]
-		s.searchErrs = s.searchErrs[1:]
-		if err != nil {
-			return nil, err
-		}
+	c.srv.searches++
+	if err := nextErr(&c.srv.searchErrs); err != nil {
+		return nil, err
 	}
-	return &ldap.SearchResult{Entries: []*ldap.Entry{{DN: "uid=test,ou=people,dc=example,dc=com"}}}, nil
+	return &ldap.SearchResult{Entries: []*ldap.Entry{{DN: fakeUserDN}}}, nil
 }
 
 func newFakeLDAP(t *testing.T, srv *fakeLDAPServer) *LDAP {
@@ -55,8 +61,8 @@ func newFakeLDAP(t *testing.T, srv *fakeLDAPServer) *LDAP {
 	authOpts := map[string]string{
 		"ldap_user_dn":          "ou=people,dc=example,dc=com",
 		"ldap_group_dn":         "ou=groups,dc=example,dc=com",
-		"ldap_bind_dn":          "uid=mosquitto,ou=people,dc=example,dc=com",
-		"ldap_bind_password":    "secret",
+		"ldap_bind_dn":          fakeServiceDN,
+		"ldap_bind_password":    fakeServicePW,
 		"ldap_user_filter":      "(uid=%s)",
 		"ldap_superuser_filter": "(uid=%s)",
 		// Without an ACL attribute, CheckAcl allows everything without a search.
@@ -64,6 +70,9 @@ func newFakeLDAP(t *testing.T, srv *fakeLDAPServer) *LDAP {
 	}
 	l, err := NewLDAPWithFactory(authOpts, log.GetLevel(), func(LDAP) (LDAPClient, error) {
 		srv.dials++
+		if err := nextErr(&srv.dialErrs); err != nil {
+			return nil, err
+		}
 		return &fakeLDAPConn{srv: srv}, nil
 	})
 	require.NoError(t, err)
@@ -74,14 +83,18 @@ func lostBind() error {
 	return ldap.NewError(ldap.LDAPResultInsufficientAccessRights, errors.New("No user currently bound"))
 }
 
+const serviceBind = fakeServiceDN + "/" + fakeServicePW
+
 // A server that drops the bind of the service connection without closing it answers code 50.
-// The backend binds again on a new connection and runs the search once more (issue #184).
+// The backend closes that connection, binds a new one as the service account and runs the search
+// once more (issue #184).
 func TestLDAPServiceSearchRebindsAfterLostBind(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		check func(l *LDAP) (bool, error)
 	}{
 		{"superuser", func(l *LDAP) (bool, error) { return l.GetSuperuser("test") }},
+		// The fake entry has no topic attribute, so the ACL check denies; it must not fail.
 		{"acl", func(l *LDAP) (bool, error) { return l.CheckAcl("test", "a/b", "c", 1) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -91,9 +104,10 @@ func TestLDAPServiceSearchRebindsAfterLostBind(t *testing.T) {
 
 			_, err := tc.check(l)
 			require.NoError(t, err)
-			require.Equal(t, 2, srv.dials, "one new connection")
-			require.Equal(t, 2, srv.binds, "bound again as the service account")
-			require.Equal(t, 2, srv.searches, "the search ran once more")
+			require.Equal(t, 2, srv.dials)
+			require.Equal(t, []string{serviceBind, serviceBind}, srv.binds)
+			require.Equal(t, 1, srv.closes, "the old connection is closed")
+			require.Equal(t, 2, srv.searches)
 		})
 	}
 
@@ -105,9 +119,9 @@ func TestLDAPServiceSearchRebindsAfterLostBind(t *testing.T) {
 		ok, err := l.GetUser("test", "pw", "c")
 		require.NoError(t, err)
 		require.True(t, ok)
-		// Service connection twice, plus the separate connection for the user bind.
-		require.Equal(t, 3, srv.dials)
-		require.Equal(t, 2, srv.searches)
+		// The service connection twice, then the separate connection for the user bind.
+		require.Equal(t, []string{serviceBind, serviceBind, fakeUserDN + "/pw"}, srv.binds)
+		require.Equal(t, 2, srv.closes, "the old service connection and the user connection")
 	})
 }
 
@@ -135,9 +149,32 @@ func TestLDAPServiceSearchRebindFailureReconnectsLater(t *testing.T) {
 	_, err := l.GetSuperuser("test")
 	require.Error(t, err)
 	require.Equal(t, 1, srv.searches)
+	require.Equal(t, 2, srv.closes, "the old connection and the one whose bind failed")
 
 	ok, err := l.GetSuperuser("test")
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, 3, srv.dials)
+}
+
+// A network error in the retry closes the new connection too, and a failed dial leaves no
+// connection: each later request connects again instead of using a dead or missing client.
+func TestLDAPServiceSearchNetworkErrorReconnectsLater(t *testing.T) {
+	srv := &fakeLDAPServer{}
+	l := newFakeLDAP(t, srv)
+	network := ldap.NewError(ldap.ErrorNetwork, errors.New("connection reset"))
+	srv.searchErrs = []error{lostBind(), network}
+
+	_, err := l.GetSuperuser("test")
+	require.Error(t, err)
+	require.Equal(t, 2, srv.closes)
+
+	srv.dialErrs = []error{errors.New("connection refused")}
+	_, err = l.GetSuperuser("test")
+	require.Error(t, err)
+
+	ok, err := l.GetSuperuser("test")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 4, srv.dials)
 }
