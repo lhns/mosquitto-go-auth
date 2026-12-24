@@ -7,41 +7,37 @@ ifeq ($(UNAME_S),Darwin)
 	LDFLAGS += -undefined dynamic_lookup
 endif
 
+.PHONY: all go-auth.h without-vcs fixture test test-integration build-docker-test run-docker-test service clean
+
 all:
 	@echo "Bulding for $(UNAME_S)"
 	env CGO_CFLAGS="$(CFLAGS)" go build -buildmode=c-archive go-auth.go
-	env CGO_LDFLAGS="$(LDFLAGS)" go build -buildmode=c-shared -o go-auth.so
+	env CGO_CFLAGS="$(CFLAGS)" CGO_LDFLAGS="$(LDFLAGS)" go build -buildmode=c-shared -o go-auth.so
 	go build pw-gen/pw.go
 
 without-vcs:
 	@echo "Bulding for $(UNAME_S)"
 	env CGO_CFLAGS="$(CFLAGS)" go build -buildvcs=false -buildmode=c-archive go-auth.go
-	env CGO_LDFLAGS="$(LDFLAGS)" go build -buildvcs=false -buildmode=c-shared -o go-auth.so
+	env CGO_CFLAGS="$(CFLAGS)" CGO_LDFLAGS="$(LDFLAGS)" go build -buildvcs=false -buildmode=c-shared -o go-auth.so
 	go build -buildvcs=false pw-gen/pw.go
 
-test:
-	cd plugin && make
-	go test ./backends/... ./cache ./hashing ./telemetry -v -count=1 -buildvcs=false
-	go test . -v -count=1 -buildvcs=false -tags test
-	rm plugin/*.so
+# Only the c-archive and its header, which the root package needs to compile.
+go-auth.h:
+	env CGO_CFLAGS="$(CFLAGS)" go build -buildmode=c-archive go-auth.go
 
-test-main:
-	cd plugin && make
-	go test . -v -count=1 -buildvcs=false -tags test
+# Custom plugin fixture for backends tests. It uses the same go tool and -race as the tests,
+# because a Go plugin must match the host binary. No "test" tag: that tag is for test binaries only.
+fixture:
+	go build -race -buildmode=plugin -o plugin/plugin.so ./plugin
 
-test-backends:
-	cd plugin && make
-	go test ./backends -v -failfast -count=1
-	rm plugin/*.so
+# Fast suite: no external services. Needs cgo/gcc and the mosquitto headers for the root package
+# (use the Docker image).
+test: go-auth.h fixture
+	go test -race -count=1 -buildvcs=false -tags test ./...
 
-test-cache:
-	go test ./cache -v -failfast -count=1
-
-test-hashing:
-	go test ./hashing -v -failfast -count=1
-
-test-telemetry:
-	go test ./telemetry -v -failfast -count=1
+# Needs the services started by run-test-in-docker.sh. -p 1: packages share the Redis and DB services.
+test-integration: go-auth.h fixture
+	go test -race -count=1 -p 1 -buildvcs=false -tags 'test,integration' ./...
 
 build-docker-test:
 	docker build -t mosquitto-go-auth.test -f Dockerfile.runtest .
@@ -54,6 +50,7 @@ service:
 	@go generate grpc/grpc.go
 
 clean:
+	rm -f plugin/plugin.so
 	rm -f go-auth.h
 	rm -f go-auth.so
 	rm -f pw

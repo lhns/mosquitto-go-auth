@@ -168,6 +168,15 @@ function prepareAndStartOpenLDAP() {
 
 checkIfContainer
 
+cd /app
+export PATH=$PATH:/usr/local/go/bin
+
+# The fast suite runs before any service starts, which proves it needs none. The script has no
+# "set -e", so failures are propagated by hand.
+if [ "$#" -eq 0 ]; then
+    make test || exit 1
+fi
+
 # Copy certificates structure to container so we
 # don't overwrite anything
 mkdir -p /test-files/certificates
@@ -183,13 +192,13 @@ prepareAndStartRedis
 prepareAndStartOpenLDAP
 sudo -u mongodb mongod --config /etc/mongod.conf &
 
+# The service setup changes the directory.
 cd /app
-export PATH=$PATH:/usr/local/go/bin
 
 set -x
 
 if [ "$#" -eq 0 ]; then
-    make test
+    make test-integration
 else
     exec "$@"
 fi

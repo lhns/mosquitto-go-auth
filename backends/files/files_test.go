@@ -306,18 +306,16 @@ func TestFiles(t *testing.T) {
 	})
 
 	Convey("On Reload files should be reloaded", t, func() {
-		pwFile, err := os.Create("../../test-files/test-passwords")
-		So(err, ShouldBeNil)
-		aclFile, err := os.Create("../../test-files/test-acls")
-		So(err, ShouldBeNil)
+		dir := t.TempDir()
+		pwPath := filepath.Join(dir, "test-passwords")
+		aclPath := filepath.Join(dir, "test-acls")
 
-		pwPath, err := filepath.Abs("../../test-files/test-passwords")
+		pwFile, err := os.Create(pwPath)
 		So(err, ShouldBeNil)
-		aclPath, err := filepath.Abs("../../test-files/test-acls")
+		defer pwFile.Close()
+		aclFile, err := os.Create(aclPath)
 		So(err, ShouldBeNil)
-
-		defer os.Remove(pwPath)
-		defer os.Remove(aclPath)
+		defer aclFile.Close()
 
 		hasher := hashing.NewHasher(authOpts, "files")
 
