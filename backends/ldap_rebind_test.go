@@ -203,3 +203,16 @@ func TestLDAPServiceBindNoSuchObjectIsAnError(t *testing.T) {
 		})
 	}
 }
+
+// The service connection error must not unwrap to the bind's result code.
+func TestLDAPServiceConnectErrorDoesNotUnwrap(t *testing.T) {
+	srv := &fakeLDAPServer{}
+	l := newFakeLDAP(t, srv)
+	srv.searchErrs = []error{lostBind()}
+	srv.bindErrs = []error{ldap.NewError(ldap.LDAPResultNoSuchObject, errors.New("bind DN deleted"))}
+
+	_, err := l.search(&ldap.SearchRequest{})
+	require.Error(t, err)
+	var ldapErr *ldap.Error
+	require.False(t, errors.As(err, &ldapErr))
+}
