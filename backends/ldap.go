@@ -154,8 +154,8 @@ func (l *LDAP) connect() error {
 	return nil
 }
 
-// closeClient closes the service connection, if there is one.
-func (l *LDAP) closeClient() {
+// disconnect closes the service connection, if there is one.
+func (l *LDAP) disconnect() {
 
 	if l.client != nil {
 		err := l.client.Close()
@@ -180,7 +180,7 @@ func (l *LDAP) searchWithRebind(request *ldap.SearchRequest) (*ldap.SearchResult
 	if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultInsufficientAccessRights {
 		log.Warn("LDAP search refused (code 50): binding the service connection again")
 
-		l.closeClient()
+		l.disconnect()
 
 		return l.search(request)
 	}
@@ -205,7 +205,7 @@ func (l *LDAP) search(request *ldap.SearchRequest) (*ldap.SearchResult, error) {
 	result, err := l.client.Search(request)
 
 	if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.ErrorNetwork {
-		l.closeClient()
+		l.disconnect()
 	}
 
 	return result, err
@@ -416,5 +416,5 @@ func (l *LDAP) GetName() string {
 
 // Halt closes the ldap connection.
 func (l *LDAP) Halt() {
-	l.closeClient()
+	l.disconnect()
 }
