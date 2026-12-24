@@ -118,14 +118,14 @@ func NewLDAPWithFactory(authOpts map[string]string, logLevel log.Level, ldapClie
 	}
 
 	// Connect to the LDAP server and bind with the provided credentials.
-	err := l.reconnectLDAP()
+	err := l.connect()
 
 	return &l, err
 }
 
-// reconnectLDAP opens the service connection and binds it as ldap_bind_dn. It is called when there
+// connect opens the service connection and binds it as ldap_bind_dn. It is called when there
 // is no service connection, and after an error there still is none.
-func (l *LDAP) reconnectLDAP() error {
+func (l *LDAP) connect() error {
 
 	log.Debugf("Connecting to LDAP server at %s", l.Url)
 
@@ -168,32 +168,33 @@ func (l *LDAP) closeClient() {
 	}
 }
 
-// search runs a search on the service connection. Some servers (for example lldap after a
-// database outage) forget the bind of a connection but keep it open; every search on it is then
-// refused with insufficientAccessRights (code 50). On that code, search binds a new connection and
-// runs the search once more. A refusal right after a fresh bind means the service account lacks the
-// rights, so that error is returned.
-func (l *LDAP) search(request *ldap.SearchRequest) (*ldap.SearchResult, error) {
+// searchWithRebind runs a search on the service connection. Some servers (for example lldap
+// after a database outage) forget the bind of a connection but keep it open; every search on it
+// is then refused with insufficientAccessRights (code 50). On that code, it binds a new
+// connection and runs the search once more. A refusal right after a fresh bind means that the
+// service account lacks the rights, so that error is returned.
+func (l *LDAP) searchWithRebind(request *ldap.SearchRequest) (*ldap.SearchResult, error) {
 
-	result, err := l.searchOnce(request)
+	result, err := l.search(request)
 
 	if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultInsufficientAccessRights {
 		log.Warn("LDAP search refused (code 50): binding the service connection again")
 
 		l.closeClient()
 
-		return l.searchOnce(request)
+		return l.search(request)
 	}
 
 	return result, err
 }
 
-// searchOnce connects if there is no service connection and runs the search. A network error
-// closes the connection, so that the next search connects again.
-func (l *LDAP) searchOnce(request *ldap.SearchRequest) (*ldap.SearchResult, error) {
+// search runs one search on the service connection, connecting first if there is none. A
+// network error closes the connection, so that the next search connects again. The checks call
+// searchWithRebind instead.
+func (l *LDAP) search(request *ldap.SearchRequest) (*ldap.SearchResult, error) {
 
 	if l.client == nil {
-		if err := l.reconnectLDAP(); err != nil {
+		if err := l.connect(); err != nil {
 			// A new error that does not unwrap to the *ldap.Error: the callers must not take a
 			// result code of the service bind (such as noSuchObject for a deleted bind DN) for
 			// an answer to the search.
@@ -224,7 +225,7 @@ func (l *LDAP) GetUser(username, password, clientid string) (bool, error) {
 		nil,
 	)
 
-	searchResult, err := l.search(searchRequest)
+	searchResult, err := l.searchWithRebind(searchRequest)
 
 	if err != nil {
 		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {
@@ -292,7 +293,7 @@ func (l *LDAP) GetSuperuser(username string) (bool, error) {
 		nil,
 	)
 
-	searchResult, err := l.search(searchRequest)
+	searchResult, err := l.searchWithRebind(searchRequest)
 
 	if err != nil {
 		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {
@@ -350,7 +351,7 @@ func (l *LDAP) CheckAcl(username, topic, clientid string, acc int32) (bool, erro
 		nil,
 	)
 
-	searchResult, err := l.search(searchRequest)
+	searchResult, err := l.searchWithRebind(searchRequest)
 
 	if err != nil {
 		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {

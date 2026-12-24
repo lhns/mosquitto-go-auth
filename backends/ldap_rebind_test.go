@@ -211,7 +211,7 @@ func TestLDAPServiceConnectErrorDoesNotUnwrap(t *testing.T) {
 	srv.searchErrs = []error{lostBind()}
 	srv.bindErrs = []error{ldap.NewError(ldap.LDAPResultNoSuchObject, errors.New("bind DN deleted"))}
 
-	_, err := l.search(&ldap.SearchRequest{})
+	_, err := l.searchWithRebind(&ldap.SearchRequest{})
 	require.Error(t, err)
 	var ldapErr *ldap.Error
 	require.False(t, errors.As(err, &ldapErr))
