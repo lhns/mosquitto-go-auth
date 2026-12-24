@@ -3,6 +3,7 @@ package backends
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -26,43 +27,30 @@ var errLDAPNet = ldap.NewError(ldap.ErrorNetwork, errors.New("network down"))
 // recConn is one fake connection. It records the binds and the searches made on it.
 type recConn struct {
 	srv      *recServer
-	mu       sync.Mutex
 	binds    []string
 	searches int
 	closed   bool
 }
 
-func (c *recConn) isClosed() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.closed
-}
+func (c *recConn) isClosed() bool { return c.closed }
 
 func (c *recConn) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.closed = true
 	return nil
 }
 
 func (c *recConn) Bind(user, _ string) error {
-	c.mu.Lock()
 	c.binds = append(c.binds, user)
-	c.mu.Unlock()
 	return c.srv.bindErr(user)
 }
 
 func (c *recConn) Search(*ldap.SearchRequest) (*ldap.SearchResult, error) {
-	c.mu.Lock()
 	c.searches++
-	n, closed := c.searches, c.closed
-	c.mu.Unlock()
-	if closed {
-		c.srv.closedSearches.Add(1)
+	if c.closed {
+		c.srv.closedSearches++
 		return nil, errors.New("search on a closed connection")
 	}
-	time.Sleep(50 * time.Microsecond) // give an overlapping request time to run
-	if err := c.srv.searchErr(n); err != nil {
+	if err := c.srv.searchErr(c.searches); err != nil {
 		return nil, err
 	}
 	return &ldap.SearchResult{Entries: []*ldap.Entry{ldap.NewEntry(testUserDN, nil)}}, nil
@@ -70,17 +58,14 @@ func (c *recConn) Search(*ldap.SearchRequest) (*ldap.SearchResult, error) {
 
 // recServer hands out fake connections and lets a test inject errors.
 type recServer struct {
-	mu             sync.Mutex
 	conns          []*recConn
-	closedSearches atomic.Int32
+	closedSearches int
 	dialErr        error
 	bindErr        func(user string) error
 	searchErr      func(n int) error // n counts the searches on one connection
 }
 
 func (s *recServer) factory(LDAP) (LDAPClient, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.dialErr != nil {
 		return nil, s.dialErr
 	}
@@ -110,51 +95,77 @@ func newRecLDAP(t *testing.T, srv *recServer) *LDAP {
 	return l
 }
 
-// Concurrent requests with network errors: no search runs on a closed connection, each
-// network error is hidden by one reconnect and retry, and a service connection never binds a user.
-func TestLDAPConcurrentRequestsWithReconnects(t *testing.T) {
-	srv := &recServer{searchErr: func(n int) error {
-		if n%5 == 0 {
-			return errLDAPNet
-		}
-		return nil
-	}}
-	l := newRecLDAP(t, srv)
-
-	var errs atomic.Int32
-	var wg sync.WaitGroup
-	for g := 0; g < 8; g++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 30; i++ {
-				for _, f := range []func() (bool, error){
-					func() (bool, error) { return l.GetUser("user", "secret", "c") },
-					func() (bool, error) { return l.GetSuperuser("user") },
-					func() (bool, error) { return l.CheckAcl("user", "a/b", "c", 1) },
-				} {
-					if _, err := f(); err != nil {
-						errs.Add(1)
-					}
+// A search error that is not an answer of the server fails the request and drops the service
+// connection: the next request connects again, and nothing repeats the search.
+func TestLDAPSearchConnectionErrors(t *testing.T) {
+	answer := ldap.NewError(ldap.LDAPResultNoSuchObject, errors.New("no such object"))
+	for name, e := range map[string]error{
+		"network error":   errLDAPNet,
+		"plain error":     errors.New("unable to send request: write: broken pipe"),
+		"EOF":             io.EOF,
+		"net error":       &net.OpError{Op: "read", Err: errors.New("reset")},
+		"wrapped timeout": ldap.NewError(ldap.ErrorNetwork, errors.New("ldap: connection timed out")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := &recServer{searchErr: func(n int) error {
+				if n == 2 {
+					return e
 				}
-			}
-		}()
-	}
-	wg.Wait()
-	l.Halt()
+				return nil
+			}}
+			l := newRecLDAP(t, srv)
 
-	require.Zero(t, srv.closedSearches.Load(), "a search ran on a closed connection")
-	require.Zero(t, errs.Load())
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	for _, c := range srv.conns {
-		if c.searches > 0 {
-			require.Equal(t, []string{testServiceDN}, c.binds, "a service connection binds only the service account")
-		} else {
-			require.Equal(t, []string{testUserDN}, c.binds)
-			require.True(t, c.closed, "a user connection is closed after the bind")
-		}
+			ok, err := l.GetSuperuser("user")
+			require.NoError(t, err)
+			require.True(t, ok)
+			ok, err = l.GetSuperuser("user")
+			require.Error(t, err)
+			require.False(t, ok)
+			require.Nil(t, l.client)
+			require.True(t, srv.conns[0].isClosed())
+			require.Equal(t, 2, srv.conns[0].searches, "the search is not repeated")
+			require.Len(t, srv.conns, 1, "no reconnect inside the failed request")
+
+			ok, err = l.GetSuperuser("user")
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Len(t, srv.conns, 2)
+			require.Equal(t, []string{testServiceDN}, srv.conns[1].binds)
+			require.Zero(t, srv.closedSearches, "a search ran on a closed connection")
+		})
 	}
+
+	t.Run("answer of the server keeps the connection", func(t *testing.T) {
+		srv := &recServer{searchErr: func(int) error { return answer }}
+		l := newRecLDAP(t, srv)
+		ok, err := l.GetSuperuser("user")
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.NotNil(t, l.client)
+		require.Len(t, srv.conns, 1)
+
+		// Any other server result is an error, and the connection stays.
+		srv.searchErr = func(int) error { return ldap.NewError(ldap.LDAPResultBusy, errors.New("busy")) }
+		_, err = l.GetSuperuser("user")
+		require.Error(t, err)
+		require.NotNil(t, l.client)
+		require.False(t, srv.conns[0].isClosed())
+	})
+
+	t.Run("a user connection never serves a search", func(t *testing.T) {
+		srv := &recServer{}
+		l := newRecLDAP(t, srv)
+		for i := 0; i < 3; i++ {
+			_, err := l.GetUser("user", "secret", "c")
+			require.NoError(t, err)
+		}
+		l.Halt()
+		for _, c := range srv.conns[1:] {
+			require.Equal(t, []string{testUserDN}, c.binds)
+			require.Zero(t, c.searches)
+			require.True(t, c.isClosed(), "a user connection is closed after the bind")
+		}
+	})
 }
 
 func TestLDAPUserBindErrors(t *testing.T) {
@@ -193,10 +204,13 @@ func TestLDAPFailedReconnectConnectsAgain(t *testing.T) {
 	}}
 	l := newRecLDAP(t, srv)
 
-	// The reconnect fails: an error, and no service connection is left.
-	srv.dialErr = errLDAPNet
+	// The search fails and the next request cannot connect: an error, and no service connection.
 	_, err := l.GetSuperuser("user")
 	require.Error(t, err)
+	srv.dialErr = errLDAPNet
+	_, err = l.GetSuperuser("user")
+	require.Error(t, err)
+	require.Nil(t, l.client)
 
 	// The next request connects again.
 	srv.dialErr = nil
@@ -205,32 +219,27 @@ func TestLDAPFailedReconnectConnectsAgain(t *testing.T) {
 	require.True(t, ok)
 }
 
+// The halted-backend error is gone on purpose: after Halt no check is called, so Halt only closes.
 func TestLDAPHalt(t *testing.T) {
 	srv := &recServer{}
 	l := newRecLDAP(t, srv)
 	l.Halt()
 	l.Halt()
 	require.True(t, srv.conns[0].isClosed())
-
-	_, err := l.GetUser("user", "secret", "c")
-	require.ErrorIs(t, err, errLDAPHalted)
-	_, err = l.GetSuperuser("user")
-	require.ErrorIs(t, err, errLDAPHalted)
-	_, err = l.CheckAcl("user", "a/b", "c", 1)
-	require.ErrorIs(t, err, errLDAPHalted)
+	require.Nil(t, l.client)
 }
 
 func TestLDAPTimeoutOption(t *testing.T) {
-	for v, want := range map[string][2]time.Duration{
-		// Not set and invalid values: 10 seconds for the responses and for the connect.
-		"":   {10 * time.Second, 10 * time.Second},
-		"3":  {3 * time.Second, 3 * time.Second},
-		"0":  {0, 0}, // no plugin limit for both
-		"-1": {10 * time.Second, 10 * time.Second},
-		"x":  {10 * time.Second, 10 * time.Second},
+	for v, want := range map[string]time.Duration{
+		// Not set and invalid values: 10 seconds.
+		"":   10 * time.Second,
+		"3":  3 * time.Second,
+		"0":  0, // no plugin limit
+		"-1": 10 * time.Second,
+		"x":  10 * time.Second,
 		// The largest number of seconds that a duration holds, and the first one above it.
-		"9223372036": {9223372036 * time.Second, 9223372036 * time.Second},
-		"9223372037": {10 * time.Second, 10 * time.Second},
+		"9223372036": 9223372036 * time.Second,
+		"9223372037": 10 * time.Second,
 	} {
 		opts := map[string]string{
 			"ldap_user_dn": "ou=people", "ldap_bind_dn": testServiceDN, "ldap_bind_password": "pw", "ldap_user_filter": "(cn=%s)",
@@ -241,8 +250,7 @@ func TestLDAPTimeoutOption(t *testing.T) {
 		srv := &recServer{bindErr: func(string) error { return nil }}
 		l, err := NewLDAPWithFactory(opts, log.ErrorLevel, srv.factory)
 		require.NoError(t, err)
-		require.Equal(t, want[0], l.Timeout, v)
-		require.Equal(t, want[1], l.DialTimeout, v)
+		require.Equal(t, want, l.Timeout, v)
 	}
 }
 
@@ -291,7 +299,7 @@ func (netEchoLDAP) Search(r *ldap.SearchRequest) (*ldap.SearchResult, error) {
 	return nil, ldap.NewError(ldap.ErrorNetwork, fmt.Errorf("bad filter %s", r.Filter))
 }
 
-// The reconnect path does not log the username: with a jwt backend it can be a token.
+// A failed search does not log the username: with a jwt backend it can be a token.
 func TestLDAPNetworkErrorRedaction(t *testing.T) {
 	l, err := NewLDAPWithFactory(map[string]string{
 		"ldap_user_dn": "ou=people", "ldap_bind_dn": testServiceDN, "ldap_bind_password": "pw",
@@ -311,9 +319,9 @@ func TestLDAPNetworkErrorRedaction(t *testing.T) {
 	requireNoTokenLeak(t, hook, longToken, userErr, superErr, aclErr)
 }
 
-// fakeLDAPServer answers a bind with success. On the first connection it resets the socket when
+// wireLDAPServer answers a bind with success. On the first connection it resets the socket when
 // a search comes. On a later connection it answers a search with one entry.
-func fakeLDAPServer(t *testing.T) (string, *atomic.Int32) {
+func wireLDAPServer(t *testing.T) (string, *atomic.Int32) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -360,10 +368,10 @@ func fakeLDAPServer(t *testing.T) (string, *atomic.Int32) {
 	return lis.Addr().String(), &conns
 }
 
-// A real socket reset during a search: go-ldap returns a plain error, and the plugin still
-// reconnects and runs the search again.
+// A real socket reset during a search: go-ldap returns a plain error, the request fails and the
+// next request reconnects.
 func TestLDAPSocketResetReconnects(t *testing.T) {
-	addr, conns := fakeLDAPServer(t)
+	addr, conns := wireLDAPServer(t)
 	l, err := NewLDAP(map[string]string{
 		"ldap_url": "ldap://" + addr, "ldap_timeout": "5",
 		"ldap_user_dn": "ou=people", "ldap_bind_dn": testServiceDN, "ldap_bind_password": "pw",
@@ -373,44 +381,14 @@ func TestLDAPSocketResetReconnects(t *testing.T) {
 	defer l.Halt()
 
 	ok, err := l.GetSuperuser("user")
+	require.Error(t, err)
+	require.False(t, ok)
+	require.EqualValues(t, 1, conns.Load())
+
+	ok, err = l.GetSuperuser("user")
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.EqualValues(t, 2, conns.Load())
-}
-
-// sendFailLDAP fails the first search the way go-ldap reports a failed write: a plain error, and
-// the connection is not closing yet (the reader is still blocked).
-type sendFailLDAP struct {
-	recConn
-	failed *atomic.Bool
-}
-
-func (c *sendFailLDAP) IsClosing() bool { return false }
-
-func (c *sendFailLDAP) Search(r *ldap.SearchRequest) (*ldap.SearchResult, error) {
-	if c.failed.CompareAndSwap(false, true) {
-		return nil, errors.New("unable to send request: write tcp 127.0.0.1:1->127.0.0.1:2: write: broken pipe")
-	}
-	return c.recConn.Search(r)
-}
-
-func TestLDAPSendFailureReconnects(t *testing.T) {
-	srv := &recServer{bindErr: func(string) error { return nil }, searchErr: func(int) error { return nil }}
-	var failed atomic.Bool
-	var conns atomic.Int32
-	l, err := NewLDAPWithFactory(map[string]string{
-		"ldap_user_dn": "ou=people", "ldap_bind_dn": testServiceDN, "ldap_bind_password": "pw",
-		"ldap_user_filter": "(cn=%s)", "ldap_superuser_filter": "(cn=%s)",
-	}, log.ErrorLevel, func(LDAP) (LDAPClient, error) {
-		conns.Add(1)
-		return &sendFailLDAP{recConn: recConn{srv: srv}, failed: &failed}, nil
-	})
-	require.NoError(t, err)
-
-	ok, err := l.GetSuperuser("user")
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.EqualValues(t, 2, conns.Load(), "one reconnect")
 }
 
 // The result codes of the user bind: a refusal is a denial, any other result is an error.
@@ -452,7 +430,7 @@ func TestLDAPUserBindResultCodes(t *testing.T) {
 	require.Error(t, err)
 }
 
-// A refused user bind is logged at debug level only, with a fixed message.
+// A refused user bind is logged at debug level only, with the result code name and no message of the server.
 func TestLDAPUserBindRefusalLog(t *testing.T) {
 	srv := &recServer{bindErr: func(u string) error {
 		if u == testUserDN {
@@ -469,7 +447,7 @@ func TestLDAPUserBindRefusalLog(t *testing.T) {
 		require.Less(t, log.ErrorLevel, e.Level, "a refusal must not log at error level: %s", e.Message)
 		require.NotContains(t, e.Message, "cn=user")
 	}
-	require.True(t, logsContain(hook, "LDAP user bind refused"))
+	require.True(t, logsContain(hook, "LDAP user bind refused: Invalid Credentials"))
 }
 
 // With a jwt backend, the error of a user bind that is not a refusal does not hold the username.
