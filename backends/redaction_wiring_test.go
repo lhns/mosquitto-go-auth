@@ -124,7 +124,7 @@ type failingLDAP struct{}
 func (failingLDAP) Close() error           { return nil }
 func (failingLDAP) Bind(_, _ string) error { return nil }
 func (failingLDAP) Search(r *ldap.SearchRequest) (*ldap.SearchResult, error) {
-	if r.Scope == ldap.ScopeBaseObject { // verifyBind
+	if isBindCheck(r) {
 		return &ldap.SearchResult{}, nil
 	}
 	return nil, fmt.Errorf("bad filter %s", r.Filter)

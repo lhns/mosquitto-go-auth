@@ -187,9 +187,23 @@ func TestLDAPServiceBindVerified(t *testing.T) {
 		require.Equal(t, 1, srv.closes)
 	})
 
-	// Another answer shows that the server took the request as bound, for example an ldap_user_dn
-	// that the service account may not read.
-	for _, code := range []uint16{ldap.LDAPResultNoSuchObject, ldap.LDAPResultInvalidDNSyntax} {
+	// The check asks for what the checks need: the subtree of ldap_user_dn, one entry, no
+	// attributes.
+	t.Run("request", func(t *testing.T) {
+		srv := &fakeLDAPServer{}
+		newFakeLDAP(t, srv)
+		r := srv.probeRequest
+		require.NotNil(t, r)
+		require.Equal(t, "ou=people,dc=example,dc=com", r.BaseDN)
+		require.Equal(t, ldap.ScopeWholeSubtree, r.Scope)
+		require.Equal(t, 1, r.SizeLimit)
+		require.False(t, r.EnforceSizeLimit, "go-ldap reports its own size limit as a network error")
+		require.Equal(t, []string{"1.1"}, r.Attributes)
+	})
+
+	// Another answer shows that the server took the request as bound: sizeLimitExceeded is the
+	// usual one, noSuchObject comes for example with an ldap_user_dn that the account may not read.
+	for _, code := range []uint16{ldap.LDAPResultSizeLimitExceeded, ldap.LDAPResultNoSuchObject, ldap.LDAPResultInvalidDNSyntax} {
 		t.Run("answer "+ldap.LDAPResultCodeMap[code], func(t *testing.T) {
 			srv := &fakeLDAPServer{probeErrs: []error{ldap.NewError(code, errors.New("refused"))}}
 			l := newFakeLDAP(t, srv)

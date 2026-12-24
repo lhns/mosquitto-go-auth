@@ -207,22 +207,34 @@ func (l *LDAP) connect() error {
 	return nil
 }
 
-// verifyBind runs a search that needs the bind: a base search of ldap_user_dn that returns no
-// attributes. Some servers answer a bind with Success but leave the connection unbound (lldap when
-// it cannot load the permissions), and every search on it is then refused with
-// insufficientAccessRights (code 50). That code, or an error that is not an answer of the server,
-// counts as a failed bind. Any other answer (also noSuchObject) is accepted.
-// WhoAmI is not used: lldap sends the authzId in the diagnostic message, which go-ldap drops.
+// verifyBind checks a fresh service bind with a search that needs it, so a bind that the server
+// answers with success but does not keep is a failed bind (lldap when it cannot load the
+// permissions refuses every search on such a connection with insufficientAccessRights). The search
+// asks for what the checks need: the subtree of ldap_user_dn, at most one entry, no attributes.
+// sizeLimitExceeded is the usual answer of a healthy server; like any other answer of the server
+// except insufficientAccessRights, it is accepted. WhoAmI is not used: lldap sends the authzId in
+// the diagnostic message, which go-ldap drops.
 func (l *LDAP) verifyBind(c LDAPClient) error {
 
-	_, err := c.Search(ldap.NewSearchRequest(l.UserDN, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
+	_, err := c.Search(ldap.NewSearchRequest(l.UserDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 1, 0, false,
 		"(objectClass=*)", []string{"1.1"}, nil))
 
-	if code, ok := ldapResultCode(err); err != nil && (!ok || code == ldap.ErrorNetwork || code == ldap.LDAPResultInsufficientAccessRights) {
+	if err == nil {
+		return nil
+	}
+
+	if code, _ := ldapResultCode(err); !isServerAnswer(err) || code == ldap.LDAPResultInsufficientAccessRights {
 		return errors.Wrap(err, "search after the bind")
 	}
 
 	return nil
+}
+
+// isServerAnswer tells an answer of the server (an *ldap.Error with a result code) from a failed
+// or closed connection: go-ldap reports those as ErrorNetwork or as plain errors.
+func isServerAnswer(err error) bool {
+	code, ok := ldapResultCode(err)
+	return ok && code != ldap.ErrorNetwork
 }
 
 // bindRefusalCode tells whether the error of a user bind refuses the login, and returns the result
@@ -332,10 +344,8 @@ func (l *LDAP) search(request *ldap.SearchRequest) (*ldap.SearchResult, error) {
 
 	result, err := l.client.Search(request)
 
-	if err != nil {
-		if code, ok := ldapResultCode(err); !ok || code == ldap.ErrorNetwork {
-			l.disconnect()
-		}
+	if err != nil && !isServerAnswer(err) {
+		l.disconnect()
 	}
 
 	return result, err

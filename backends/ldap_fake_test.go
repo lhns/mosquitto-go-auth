@@ -21,10 +21,11 @@ type fakeLDAPServer struct {
 	conns          []*fakeLDAPConn // every connection that the factory opened, in order
 	dials          int
 	closes         int
-	searches       int      // the searches of the checks
-	probes         int      // the searches of verifyBind
-	closedSearches int      // searches that ran on a closed connection
-	binds          []string // "dn/password" of each bind, in order
+	searches       int                 // the searches of the checks
+	probes         int                 // the searches of verifyBind
+	probeRequest   *ldap.SearchRequest // the last search of verifyBind
+	closedSearches int                 // searches that ran on a closed connection
+	binds          []string            // "dn/password" of each bind, in order
 	// dialErrs, bindErrs, searchErrs and probeErrs are returned by the first calls, in order
 	// (nil: success).
 	dialErrs   []error
@@ -66,9 +67,10 @@ func (c *fakeLDAPConn) Bind(username, password string) error {
 }
 
 func (c *fakeLDAPConn) Search(r *ldap.SearchRequest) (*ldap.SearchResult, error) {
-	if r.Scope == ldap.ScopeBaseObject && len(r.Attributes) == 1 && r.Attributes[0] == "1.1" { // verifyBind
+	if isBindCheck(r) {
 		c.probes++
 		c.srv.probes++
+		c.srv.probeRequest = r
 		return &ldap.SearchResult{}, nextErr(&c.srv.probeErrs)
 	}
 	c.searches++
@@ -117,4 +119,9 @@ func fakeLDAPOpts() map[string]string {
 		// Without an ACL attribute, CheckAcl allows everything without a search.
 		"ldap_acl_topic_pattern_attribute": "mqtt_topic_pattern",
 	}
+}
+
+// isBindCheck tells the search of verifyBind from the searches of the checks.
+func isBindCheck(r *ldap.SearchRequest) bool {
+	return r.Filter == "(objectClass=*)" && len(r.Attributes) == 1 && r.Attributes[0] == "1.1"
 }
