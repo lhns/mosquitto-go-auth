@@ -3,9 +3,8 @@ package backends
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"fmt"
-	"io/ioutil"
+	"math"
 	"strconv"
 	"time"
 
@@ -28,17 +27,22 @@ type GRPC struct {
 	disableSuperuser bool
 	dialOptions      []grpc.DialOption
 	hostname         string
-	timeout          int
+	dialTimeoutMs    int
+	callTimeout      time.Duration // limit of each check RPC, see grpc_timeout_ms; 0 means no limit
 	name             string
 	hideToken        bool // a jwt backend is configured: the error text can echo the token
 }
 
-const defaultGRPCTimeoutMs = 500
+const (
+	defaultGRPCDialTimeoutMs = 500
+	defaultGRPCCallTimeoutMs = 5000
+)
 
 // NewGRPC tries to connect to the gRPC service at the given host.
 func NewGRPC(authOpts map[string]string, logLevel log.Level) (*GRPC, error) {
 	g := &GRPC{
-		timeout: defaultGRPCTimeoutMs,
+		dialTimeoutMs: defaultGRPCDialTimeoutMs,
+		callTimeout:   defaultGRPCCallTimeoutMs * time.Millisecond,
 	}
 
 	if authOpts["grpc_host"] == "" || authOpts["grpc_port"] == "" {
@@ -55,7 +59,15 @@ func NewGRPC(authOpts map[string]string, logLevel log.Level) (*GRPC, error) {
 		if err != nil {
 			log.Warnf("invalid grpc dial timeout value: %s", err)
 		} else {
-			g.timeout = timeoutMs
+			g.dialTimeoutMs = timeoutMs
+		}
+	}
+
+	if v, ok := authOpts["grpc_timeout_ms"]; ok {
+		if ms, err := strconv.ParseInt(v, 10, 64); err == nil && ms >= 0 && ms <= math.MaxInt64/int64(time.Millisecond) {
+			g.callTimeout = time.Duration(ms) * time.Millisecond
+		} else {
+			log.Warnf("option grpc_timeout_ms must be a number of milliseconds (0 for no limit) in the range of a duration, the default (%d) is used", defaultGRPCCallTimeoutMs)
 		}
 	}
 
@@ -65,7 +77,12 @@ func NewGRPC(authOpts map[string]string, logLevel log.Level) (*GRPC, error) {
 	addr := fmt.Sprintf("%s:%s", authOpts["grpc_host"], authOpts["grpc_port"])
 	withBlock := authOpts["grpc_fail_on_dial_error"] == "true"
 
-	options, err := setup(addr, caCert, tlsCert, tlsKey, withBlock, func() bool { return g.hideToken })
+	tlsMode, err := parseGRPCTLSMode(authOpts, caCert, tlsCert, tlsKey)
+	if err != nil {
+		return nil, err
+	}
+
+	options, err := setup(addr, tlsMode, caCert, tlsCert, tlsKey, withBlock, func() bool { return g.hideToken })
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +106,9 @@ func (o *GRPC) GetUser(username, password, clientid string) (bool, error) {
 		Clientid: clientid,
 	}
 
-	resp, err := o.client.GetUser(context.Background(), &req)
+	ctx, cancel := o.callContext()
+	defer cancel()
+	resp, err := o.client.GetUser(ctx, &req)
 
 	if err != nil {
 		err = hideToken(o.hideToken, err, username)
@@ -111,7 +130,9 @@ func (o *GRPC) GetSuperuser(username string) (bool, error) {
 		Username: username,
 	}
 
-	resp, err := o.client.GetSuperuser(context.Background(), &req)
+	ctx, cancel := o.callContext()
+	defer cancel()
+	resp, err := o.client.GetSuperuser(ctx, &req)
 
 	if err != nil {
 		err = hideToken(o.hideToken, err, username)
@@ -132,7 +153,9 @@ func (o *GRPC) CheckAcl(username, topic, clientid string, acc int32) (bool, erro
 		Acc:      acc,
 	}
 
-	resp, err := o.client.CheckAcl(context.Background(), &req)
+	ctx, cancel := o.callContext()
+	defer cancel()
+	resp, err := o.client.CheckAcl(ctx, &req)
 
 	if err != nil {
 		err = hideToken(o.hideToken, err, username)
@@ -144,10 +167,20 @@ func (o *GRPC) CheckAcl(username, topic, clientid string, acc int32) (bool, erro
 
 }
 
+// callContext limits one RPC of a check to grpc_timeout_ms. With 0 there is no deadline.
+func (o *GRPC) callContext() (context.Context, context.CancelFunc) {
+	if o.callTimeout == 0 {
+		return context.Background(), func() {}
+	}
+	return context.WithTimeout(context.Background(), o.callTimeout)
+}
+
 // GetName gets the gRPC backend's name.
 func (o *GRPC) GetName() string {
 	if len(o.name) == 0 {
-		resp, err := o.client.GetName(context.Background(), &empty.Empty{})
+		ctx, cancel := o.callContext()
+		defer cancel()
+		resp, err := o.client.GetName(ctx, &empty.Empty{})
 
 		if err != nil {
 			o.name = "gRPC"
@@ -171,9 +204,45 @@ func (o *GRPC) Halt() {
 	}
 }
 
+// grpcTLSMode is the value of grpc_with_tls.
+type grpcTLSMode int
+
+const (
+	grpcTLSAuto grpcTLSMode = iota // not set: a CA selects TLS, no CA selects plaintext
+	grpcTLSOn                      // true: TLS, with the system roots when there is no CA
+	grpcTLSOff                     // false: plaintext
+)
+
+// parseGRPCTLSMode reads grpc_with_tls. With false, a TLS file option that is set only gets a
+// warning.
+func parseGRPCTLSMode(authOpts map[string]string, caCert, tlsCert, tlsKey string) (grpcTLSMode, error) {
+	v, ok := authOpts["grpc_with_tls"]
+	switch {
+	case !ok:
+		return grpcTLSAuto, nil
+	case v == "true":
+		return grpcTLSOn, nil
+	case v == "false":
+		for _, f := range []struct{ option, value string }{
+			{"grpc_ca_cert", caCert}, {"grpc_tls_cert", tlsCert}, {"grpc_tls_key", tlsKey},
+		} {
+			if f.value != "" {
+				warnNoEffect(f.option, "grpc_with_tls is false, so plaintext is used")
+			}
+		}
+		return grpcTLSOff, nil
+	}
+	// This includes an empty value: it is not "not set".
+	return 0, errors.New("grpc_with_tls must be true or false")
+}
+
+// setup builds the dial options for the TLS mode: plaintext, or TLS with the CA in caCert (the
+// system roots when there is none) and the client certificate in tlsCert and tlsKey.
 func setup(
-	hostname, caCert, tlsCert, tlsKey string, withBlock bool, hideToken func() bool,
+	hostname string, mode grpcTLSMode, caCert, tlsCert, tlsKey string, withBlock bool, hideToken func() bool,
 ) ([]grpc.DialOption, error) {
+	useTLS := mode == grpcTLSOn || mode == grpcTLSAuto && caCert != ""
+
 	logrusEntry := log.NewEntry(log.StandardLogger())
 	logrusOpts := []grpc_logrus.Option{
 		grpc_logrus.WithLevels(grpc_logrus.DefaultCodeToLevel),
@@ -198,22 +267,24 @@ func setup(
 		nsOpts = append(nsOpts, grpc.WithBlock())
 	}
 
-	if len(caCert) == 0 {
+	if !useTLS {
 		nsOpts = append(nsOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		log.WithField("server", hostname).Warning("creating insecure grpc client")
+		if mode == grpcTLSOff {
+			log.WithField("server", hostname).Warning("creating insecure grpc client: grpc_with_tls is false, so the traffic and the credentials are not encrypted")
+		} else {
+			log.WithField("server", hostname).Warning("creating insecure grpc client: no grpc_ca_cert is set. Set grpc_with_tls to true to require TLS, or to false to confirm plaintext")
+		}
 	} else {
 		log.WithField("server", hostname).Info("creating grpc client")
 
-		caCertBytes, err := ioutil.ReadFile(caCert)
-		if err != nil {
-			return nil, errors.Wrap(err, fmt.Sprintf("could not load grpc ca certificate (grpc_ca_cert) from file (%s)", caCert))
-		}
-		caCertPool := x509.NewCertPool()
-		if !caCertPool.AppendCertsFromPEM(caCertBytes) {
-			return nil, errors.New("append ca cert to pool error. Maybe the ca file (grpc_ca_cert) does not contain a valid x509 certificate")
-		}
-		tlsConfig := &tls.Config{
-			RootCAs: caCertPool,
+		// Without a CA, RootCAs stays nil: the system roots verify the server.
+		tlsConfig := &tls.Config{}
+		if caCert != "" {
+			pool, err := loadCAPool(caCert)
+			if err != nil {
+				return nil, errors.Wrap(err, "grpc_ca_cert")
+			}
+			tlsConfig.RootCAs = pool
 		}
 
 		if len(tlsCert) != 0 && len(tlsKey) != 0 {
@@ -234,7 +305,7 @@ func setup(
 }
 
 func (g *GRPC) initClient() error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(g.timeout)*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(g.dialTimeoutMs)*time.Millisecond)
 	defer cancel()
 
 	gsClient, err := grpc.DialContext(ctx, g.hostname, g.dialOptions...)

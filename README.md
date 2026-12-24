@@ -1008,11 +1008,18 @@ The following options are supported by the `jwt` backend when remote is set to t
 | auth_opt_jwt_aclcheck_uri   |           |     Y     | URI for check acl                                             |
 | auth_opt_jwt_with_tls       | false     |     N     | Use TLS on connect                                            |
 | auth_opt_jwt_verify_peer    | false     |     N     | Whether to verify peer for tls                                |
+| auth_opt_jwt_ca_cert        |           |     N     | PEM file with CA certificates                                 |
 | auth_opt_jwt_response_mode  | status    |     N     | Response type (status, json, text)                            |
 | auth_opt_jwt_params_mode    | json      |     N     | Data type (json, form)                                        |
 | auth_opt_jwt_user_agent     | mosquitto |     N     | User agent for requests                                       |
 | auth_opt_jwt_http_method    | POST      |     N     | Http method used (POST, GET, PUT)                             |
 | auth_opt_jwt_host_whitelist |           |    Y/N    | List of hosts that are eligible to be an authoritative server |
+
+A 2xx response body may be at most 1 MiB, in every response mode; a larger body makes the check fail with an error.
+
+The plugin does not follow redirects. A 3xx response is an error, like a 5xx, so the check is not cached as a denial. Set `jwt_host`, `jwt_port`, `jwt_with_tls` and the URI options to the final location.
+
+The default of `jwt_verify_peer` is `false`: with `jwt_with_tls true`, the plugin does not check the server certificate, and it logs a warning at startup. Set `jwt_verify_peer true` to check the certificate against the system CA pool. For a private CA, set `jwt_ca_cert` to a PEM file with one or more CA certificates: the plugin then trusts only these CAs, not the system CAs. When `jwt_with_tls` and `jwt_verify_peer` are `true`, a file that cannot be read, or that has no valid PEM certificate, stops the start of the plugin. When `jwt_with_tls` or `jwt_verify_peer` is `false`, `jwt_ca_cert` has no effect: the plugin does not read the file and logs a warning.
 
 URIs (like jwt_getuser_uri) are expected to be in the form `/path`. For example, if jwt_with_tls is `false`, jwt_host is `localhost`, jwt_port `3000` and jwt_getuser_uri is `/user`, mosquitto will send a http request to `http://localhost:3000/user` to get a response to check against. How data is sent (either json encoded or as form values) and received (as a simple http status code, a json encoded response or plain text), is given by options jwt_response_mode and jwt_params_mode.
 
@@ -1262,12 +1269,19 @@ The following options are supported:
 | auth_opt_http_aclcheck_uri  |           |     Y     | URI for check acl                  |
 | auth_opt_http_with_tls      | false     |     N     | Use TLS on connect                 |
 | auth_opt_http_verify_peer   | false     |     N     | Whether to verify peer for tls     |
+| auth_opt_http_ca_cert       |           |     N     | PEM file with CA certificates      |
 | auth_opt_http_response_mode | status    |     N     | Response type (status, json, text) |
 | auth_opt_http_params_mode   | json      |     N     | Data type (json, form)             |
 | auth_opt_http_timeout       | 5         |     N     | Timeout in seconds                 |
 | auth_opt_http_user_agent    | mosquitto |     N     | User Agent to use in requests      |
 | auth_opt_http_method        | POST      |     N     | Http method used (POST, GET, PUT)  |
 | auth_opt_http_header_<name> |           |     N     | Extra header forwarded to backend  |
+
+A 2xx response body may be at most 1 MiB, in every response mode; a larger body makes the check fail with an error.
+
+The plugin does not follow redirects. A 3xx response is an error, like a 5xx, so the check is not cached as a denial. Set `http_host`, `http_port`, `http_with_tls` and the URI options to the final location.
+
+The default of `http_verify_peer` is `false`: with `http_with_tls true`, the plugin does not check the server certificate, and it logs a warning at startup. Set `http_verify_peer true` to check the certificate against the system CA pool. For a private CA, set `http_ca_cert` to a PEM file with one or more CA certificates: the plugin then trusts only these CAs, not the system CAs. When `http_with_tls` and `http_verify_peer` are `true`, a file that cannot be read, or that has no valid PEM certificate, stops the start of the plugin. When `http_with_tls` or `http_verify_peer` is `false`, `http_ca_cert` has no effect: the plugin does not read the file and logs a warning.
 
 #### Response mode
 
@@ -1478,6 +1492,8 @@ Options for `ldap` are the following:
 | Option                                    | default              | Mandatory | Meaning                                                            |
 |-------------------------------------------|----------------------|:---------:|--------------------------------------------------------------------|
 | auth_opt_ldap_url                         | ldap://localhost:389 |     N     | LDAP Server URL                                                    |
+| auth_opt_ldap_ca_cert                     | ""                   |     N     | PEM file with CA certificates for an `ldaps://` server. Only these CAs are trusted, not the system CAs. With another URL it has no effect (a warning is logged). |
+| auth_opt_ldap_timeout                     | 10                   |     N     | Seconds for the connect and each bind and search response, see below |
 | auth_opt_ldap_user_dn                     |                      |     Y     | LDAP User DN                                                       |
 | auth_opt_ldap_group_dn                    |                      |     N     | LDAP Group DN, Required for acl checks                        |
 | auth_opt_ldap_bind_dn                     |                      |     Y     | LDAP Bind DN                                                       |
@@ -1503,6 +1519,14 @@ auth_opt_ldap_superuser_filter (&(uid=%s)(objectClass=person)(memberOf=mqtt_supe
 auth_opt_ldap_acl_topic_pattern_attribute mqtt_topic_pattern
 auth_opt_ldap_acl_acc_attribute mqtt_topic_acc
 ```
+
+`ldap_timeout` is the number of seconds that the plugin waits for the connect and for the response to each bind and search (default 10). `0` means no limit from the plugin (the connect limit of 60 seconds of earlier versions is gone too). A value that is not a number of 0 or more gives a warning and the default.
+
+The plugin keeps one service connection, bound with `ldap_bind_dn`, for all searches (user, superuser and ACL). After a network error or a timeout the request fails and the next request connects again, without a pause: while the server is down, each request can cost up to `ldap_timeout` seconds. If a search is refused with `insufficientAccessRights` (code 50), which some servers answer after they drop the bind of the connection, the plugin binds a new connection and searches once more.
+
+The plugin checks a user password on a separate connection that it opens for each check. These results deny the user: an empty password, `invalidCredentials`, `noSuchObject`, `invalidDNSyntax`, `constraintViolation` (for example a password policy), `inappropriateAuthentication` and `insufficientAccessRights`. Any other result (for example `busy`, `unavailable` or `unwillingToPerform`) and every network error is an error, not a denial, so it is not cached.
+
+`ldap_ca_cert` is read only for an `ldaps://` URL. With another URL it has no effect: the plugin logs a warning and starts, and the connection is not encrypted.
 
 
 ### Custom
@@ -1577,17 +1601,27 @@ The following options are supported:
 | ---------------------------------- | --------- | :-------: | ------------------------------ |
 | auth_opt_grpc_host                 |           |     Y     | gRPC server hostname           |
 | auth_opt_grpc_port                 |           |     Y     | gRPC server port number        |
+| auth_opt_grpc_with_tls             |           |     N     | true: TLS, false: plaintext    |
 | auth_opt_grpc_ca_cert              |           |     N     | gRPC server CA cert path       |
 | auth_opt_grpc_tls_cert             |           |     N     | gRPC client TLS cert path      |
 | auth_opt_grpc_tls_key              |           |     N     | gRPC client TLS key path       |
 | auth_opt_grpc_disable_superuser    |   false   |     N     | disable superuser checks       |
 | auth_opt_grpc_fail_on_dial_error   |   false   |     N     | fail to init on dial error     |
+| auth_opt_grpc_timeout_ms           |   5000    |     N     | timeout of each check RPC in ms (0: no limit) |
 | auth_opt_grpc_dial_timeout_ms      |   500     |     N     | dial timeout in ms             |
 
-The last one, `grpc_fail_on_dial_error` indicates if failing to dial the service on initialization should be
+`grpc_fail_on_dial_error` indicates if failing to dial the service on initialization should be
 treated as a fatal error, or it should only be logged and then an attempt to redial should be made on every
 user or ACL check until the connection may be established. Then the backend will assume it has a healthy client
 and let the underlying package manage automatic reconnections.
+
+`grpc_with_tls` selects TLS or plaintext for the connection to the service, as `http_with_tls` and `jwt_with_tls` do:
+
+- Not set: TLS with `grpc_ca_cert`, otherwise plaintext with a warning at startup.
+- `true`: the plugin requires TLS. It verifies the server with `grpc_ca_cert` when it is set, or with the system CAs when it is not.
+- `false`: the plugin uses plaintext and logs a warning at startup. The traffic and the credentials are not encrypted. `grpc_ca_cert`, `grpc_tls_cert` and `grpc_tls_key` have no effect then: the plugin does not read them and logs a warning for each one that is set.
+
+Any other value stops the start of the plugin.
 
 #### Service
 

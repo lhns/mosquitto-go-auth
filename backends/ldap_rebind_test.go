@@ -5,79 +5,8 @@ import (
 	"testing"
 
 	"github.com/go-ldap/ldap/v3"
-	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 )
-
-const (
-	fakeServiceDN = "uid=mosquitto,ou=people,dc=example,dc=com"
-	fakeServicePW = "secret"
-	fakeUserDN    = "uid=test,ou=people,dc=example,dc=com"
-)
-
-// fakeLDAPServer scripts the answers of all connections that the factory opens.
-type fakeLDAPServer struct {
-	dials    int
-	closes   int
-	searches int
-	binds    []string // "dn/password" of each bind, in order
-	// dialErrs, bindErrs and searchErrs are returned by the first calls, in order (nil: success).
-	dialErrs   []error
-	bindErrs   []error
-	searchErrs []error
-}
-
-func nextErr(errs *[]error) error {
-	if len(*errs) == 0 {
-		return nil
-	}
-	err := (*errs)[0]
-	*errs = (*errs)[1:]
-	return err
-}
-
-type fakeLDAPConn struct{ srv *fakeLDAPServer }
-
-func (c *fakeLDAPConn) Close() error {
-	c.srv.closes++
-	return nil
-}
-
-func (c *fakeLDAPConn) Bind(username, password string) error {
-	c.srv.binds = append(c.srv.binds, username+"/"+password)
-	return nextErr(&c.srv.bindErrs)
-}
-
-func (c *fakeLDAPConn) Search(*ldap.SearchRequest) (*ldap.SearchResult, error) {
-	c.srv.searches++
-	if err := nextErr(&c.srv.searchErrs); err != nil {
-		return nil, err
-	}
-	return &ldap.SearchResult{Entries: []*ldap.Entry{{DN: fakeUserDN}}}, nil
-}
-
-func newFakeLDAP(t *testing.T, srv *fakeLDAPServer) *LDAP {
-	t.Helper()
-	authOpts := map[string]string{
-		"ldap_user_dn":          "ou=people,dc=example,dc=com",
-		"ldap_group_dn":         "ou=groups,dc=example,dc=com",
-		"ldap_bind_dn":          fakeServiceDN,
-		"ldap_bind_password":    fakeServicePW,
-		"ldap_user_filter":      "(uid=%s)",
-		"ldap_superuser_filter": "(uid=%s)",
-		// Without an ACL attribute, CheckAcl allows everything without a search.
-		"ldap_acl_topic_pattern_attribute": "mqtt_topic_pattern",
-	}
-	l, err := NewLDAPWithFactory(authOpts, log.GetLevel(), func(LDAP) (LDAPClient, error) {
-		srv.dials++
-		if err := nextErr(&srv.dialErrs); err != nil {
-			return nil, err
-		}
-		return &fakeLDAPConn{srv: srv}, nil
-	})
-	require.NoError(t, err)
-	return l
-}
 
 func lostBind() error {
 	return ldap.NewError(ldap.LDAPResultInsufficientAccessRights, errors.New("No user currently bound"))
@@ -172,6 +101,7 @@ func TestLDAPServiceSearchNetworkErrorReconnectsLater(t *testing.T) {
 	srv.dialErrs = []error{errors.New("connection refused")}
 	_, err = l.GetSuperuser("test")
 	require.Error(t, err)
+	require.Nil(t, l.client)
 
 	ok, err := l.GetSuperuser("test")
 	require.NoError(t, err)

@@ -2,16 +2,13 @@ package backends
 
 import (
 	"bytes"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
 	h "net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
@@ -161,16 +158,11 @@ func NewRemoteJWTChecker(authOpts map[string]string, options tokenOptions, versi
 		}
 	}
 
-	checker.client = &h.Client{Timeout: time.Duration(checker.timeout) * time.Second}
-
-	if !checker.verifyPeer {
-		tr := &h.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			MaxIdleConns:    100,
-			IdleConnTimeout: 90 * time.Second,
-		}
-		checker.client.Transport = tr
+	roots, err := remoteRootCAs("jwt", checker.withTLS, checker.verifyPeer, authOpts["jwt_ca_cert"])
+	if err != nil {
+		return nil, errors.Errorf("JWT backend error: %s", err)
 	}
+	checker.client = newRemoteClient(checker.timeout, checker.verifyPeer, roots)
 
 	return checker, nil
 }
@@ -282,7 +274,6 @@ func (o *remoteJWTChecker) jwtRequest(uri, token string, dataMap map[string]inte
 		fullURI = fmt.Sprintf("%s%s:%s%s", tlsStr, host, o.port, uri)
 	}
 
-	var resp *h.Response
 	var req *h.Request
 
 	switch o.paramsMode {
@@ -319,7 +310,7 @@ func (o *remoteJWTChecker) jwtRequest(uri, token string, dataMap map[string]inte
 
 	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 
-	resp, err = o.client.Do(req)
+	status, body, err := doRemote(o.client, req)
 
 	if err != nil {
 		err = hideToken(true, err, token)
@@ -327,29 +318,16 @@ func (o *remoteJWTChecker) jwtRequest(uri, token string, dataMap map[string]inte
 		return false, err
 	}
 
-	defer resp.Body.Close()
-
-	body, err := ioutil.ReadAll(resp.Body)
-
-	if err != nil {
-		err = hideToken(true, err, token)
-		log.Errorf("read error: %s", err)
-		return false, err
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		log.Infof("error code: %d", resp.StatusCode)
-		if resp.StatusCode >= 500 {
-			err = fmt.Errorf("error code: %d", resp.StatusCode)
-		}
-		return false, err
+	if status < 200 || status >= 300 {
+		log.Infof("error code: %d", status)
+		return false, nil
 	}
 
 	if o.responseMode == "text" {
 
 		//For test response, we expect "ok" or an error message.
 		if string(body) != "ok" {
-			log.Infof("api error: status %d", resp.StatusCode)
+			log.Infof("api error: status %d", status)
 			return false, nil
 		}
 
@@ -365,7 +343,7 @@ func (o *remoteJWTChecker) jwtRequest(uri, token string, dataMap map[string]inte
 		}
 
 		if !response.Ok {
-			log.Infof("api error: status %d", resp.StatusCode)
+			log.Infof("api error: status %d", status)
 			return false, nil
 		}
 
