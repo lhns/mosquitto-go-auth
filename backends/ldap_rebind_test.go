@@ -146,3 +146,24 @@ func TestLDAPServiceConnectErrorDoesNotUnwrap(t *testing.T) {
 	var ldapErr *ldap.Error
 	require.False(t, errors.As(err, &ldapErr))
 }
+
+// A server can answer the service bind with success without keeping it (lldap while it cannot load
+// the permissions). Each request then binds again and fails with an error, which is not cached, and
+// the first request after the server recovers succeeds again: no check after the bind is needed.
+func TestLDAPServiceRecoversFromBindNotKept(t *testing.T) {
+	srv := &fakeLDAPServer{}
+	l := newFakeLDAP(t, srv)
+	// Two requests: their search and the search after the new bind are refused.
+	srv.searchErrs = []error{lostBind(), lostBind(), lostBind(), lostBind()}
+
+	for i := 0; i < 2; i++ {
+		ok, err := l.GetSuperuser("test")
+		require.Error(t, err, "an error, not a cached denial")
+		require.False(t, ok)
+	}
+	require.Equal(t, 3, srv.dials, "startup and one new bind per failed request")
+
+	ok, err := l.GetSuperuser("test")
+	require.NoError(t, err)
+	require.True(t, ok)
+}
