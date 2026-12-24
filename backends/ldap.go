@@ -171,8 +171,9 @@ func NewLDAPWithFactory(authOpts map[string]string, logLevel log.Level, ldapClie
 	return &l, err
 }
 
-// connect opens the service connection and binds it as ldap_bind_dn. It is called when there
-// is no service connection, and after an error there still is none.
+// connect opens the service connection, binds it as ldap_bind_dn and checks the bind with
+// verifyBind. It is called when there is no service connection, and after an error there still is
+// none.
 func (l *LDAP) connect() error {
 
 	log.Debugf("Connecting to LDAP server at %s", l.Url)
@@ -187,6 +188,10 @@ func (l *LDAP) connect() error {
 
 	err = ldapClient.Bind(l.BindDN, l.BindPass)
 
+	if err == nil {
+		err = l.verifyBind(ldapClient)
+	}
+
 	if err != nil {
 		log.Errorf("LDAP bind error: %s", err)
 
@@ -198,6 +203,24 @@ func (l *LDAP) connect() error {
 	}
 
 	l.client = ldapClient
+
+	return nil
+}
+
+// verifyBind runs a search that needs the bind: a base search of ldap_user_dn that returns no
+// attributes. Some servers answer a bind with Success but leave the connection unbound (lldap when
+// it cannot load the permissions), and every search on it is then refused with
+// insufficientAccessRights (code 50). That code, or an error that is not an answer of the server,
+// counts as a failed bind. Any other answer (also noSuchObject) is accepted.
+// WhoAmI is not used: lldap sends the authzId in the diagnostic message, which go-ldap drops.
+func (l *LDAP) verifyBind(c LDAPClient) error {
+
+	_, err := c.Search(ldap.NewSearchRequest(l.UserDN, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
+		"(objectClass=*)", []string{"1.1"}, nil))
+
+	if code, ok := ldapResultCode(err); err != nil && (!ok || code == ldap.ErrorNetwork || code == ldap.LDAPResultInsufficientAccessRights) {
+		return errors.Wrap(err, "search after the bind")
+	}
 
 	return nil
 }

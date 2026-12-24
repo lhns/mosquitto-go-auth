@@ -21,13 +21,16 @@ type fakeLDAPServer struct {
 	conns          []*fakeLDAPConn // every connection that the factory opened, in order
 	dials          int
 	closes         int
-	searches       int
+	searches       int      // the searches of the checks
+	probes         int      // the searches of verifyBind
 	closedSearches int      // searches that ran on a closed connection
 	binds          []string // "dn/password" of each bind, in order
-	// dialErrs, bindErrs and searchErrs are returned by the first calls, in order (nil: success).
+	// dialErrs, bindErrs, searchErrs and probeErrs are returned by the first calls, in order
+	// (nil: success).
 	dialErrs   []error
 	bindErrs   []error
 	searchErrs []error
+	probeErrs  []error
 	// onSearch, if set, returns the error of each search before searchErrs does.
 	onSearch func(*ldap.SearchRequest) error
 }
@@ -46,6 +49,7 @@ type fakeLDAPConn struct {
 	srv      *fakeLDAPServer
 	binds    []string // the DNs bound on this connection
 	searches int
+	probes   int
 	closed   bool
 }
 
@@ -62,6 +66,11 @@ func (c *fakeLDAPConn) Bind(username, password string) error {
 }
 
 func (c *fakeLDAPConn) Search(r *ldap.SearchRequest) (*ldap.SearchResult, error) {
+	if r.Scope == ldap.ScopeBaseObject && len(r.Attributes) == 1 && r.Attributes[0] == "1.1" { // verifyBind
+		c.probes++
+		c.srv.probes++
+		return &ldap.SearchResult{}, nextErr(&c.srv.probeErrs)
+	}
 	c.searches++
 	c.srv.searches++
 	if c.closed {
@@ -92,7 +101,13 @@ func (s *fakeLDAPServer) factory(LDAP) (LDAPClient, error) {
 
 func newFakeLDAP(t *testing.T, srv *fakeLDAPServer) *LDAP {
 	t.Helper()
-	authOpts := map[string]string{
+	l, err := NewLDAPWithFactory(fakeLDAPOpts(), log.GetLevel(), srv.factory)
+	require.NoError(t, err)
+	return l
+}
+
+func fakeLDAPOpts() map[string]string {
+	return map[string]string{
 		"ldap_user_dn":          "ou=people,dc=example,dc=com",
 		"ldap_group_dn":         "ou=groups,dc=example,dc=com",
 		"ldap_bind_dn":          fakeServiceDN,
@@ -102,7 +117,4 @@ func newFakeLDAP(t *testing.T, srv *fakeLDAPServer) *LDAP {
 		// Without an ACL attribute, CheckAcl allows everything without a search.
 		"ldap_acl_topic_pattern_attribute": "mqtt_topic_pattern",
 	}
-	l, err := NewLDAPWithFactory(authOpts, log.GetLevel(), srv.factory)
-	require.NoError(t, err)
-	return l
 }

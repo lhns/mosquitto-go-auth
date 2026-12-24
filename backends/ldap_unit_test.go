@@ -81,6 +81,7 @@ func TestLDAPSearchConnectionErrors(t *testing.T) {
 		for _, c := range srv.conns[1:] {
 			require.Equal(t, []string{fakeUserDN}, c.binds)
 			require.Zero(t, c.searches)
+			require.Zero(t, c.probes, "only the service bind is checked")
 			require.True(t, c.closed, "a user connection is closed after the bind")
 		}
 	})
@@ -175,7 +176,7 @@ func TestLDAPNetworkErrorRedaction(t *testing.T) {
 }
 
 // wireLDAPServer answers a bind with success. On the first connection it resets the socket when
-// a search comes. On a later connection it answers a search with one entry.
+// the search after verifyBind comes. On a later connection it answers a search with one entry.
 func wireLDAPServer(t *testing.T) (string, *atomic.Int32) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -191,6 +192,7 @@ func wireLDAPServer(t *testing.T) (string, *atomic.Int32) {
 			n := conns.Add(1)
 			go func(c net.Conn, first bool) {
 				defer c.Close()
+				searches := 0
 				buf := make([]byte, 4096)
 				for {
 					m, err := c.Read(buf)
@@ -207,7 +209,9 @@ func wireLDAPServer(t *testing.T) (string, *atomic.Int32) {
 					case 0x60: // bind request: success
 						_, _ = c.Write([]byte{0x30, 0x0c, 0x02, 0x01, id, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00})
 					case 0x63: // search request
-						if first {
+						searches++
+						// The first search is verifyBind.
+						if first && searches == 2 {
 							_ = c.(*net.TCPConn).SetLinger(0) // reset, not a clean close
 							return
 						}

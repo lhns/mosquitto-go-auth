@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/go-ldap/ldap/v3"
+	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,6 +38,7 @@ func TestLDAPServiceSearchRebindsAfterLostBind(t *testing.T) {
 			require.Equal(t, []string{serviceBind, serviceBind}, srv.binds)
 			require.Equal(t, 1, srv.closes, "the old connection is closed")
 			require.Equal(t, 2, srv.searches)
+			require.Equal(t, 2, srv.probes, "each service bind is checked")
 		})
 	}
 
@@ -145,4 +147,54 @@ func TestLDAPServiceConnectErrorDoesNotUnwrap(t *testing.T) {
 	require.Error(t, err)
 	var ldapErr *ldap.Error
 	require.False(t, errors.As(err, &ldapErr))
+}
+
+// A server can answer the service bind with Success and still leave the connection unbound (lldap
+// when it cannot load the permissions). The search after the bind is then refused with code 50,
+// and the bind counts as failed.
+func TestLDAPServiceBindVerified(t *testing.T) {
+	t.Run("startup", func(t *testing.T) {
+		srv := &fakeLDAPServer{probeErrs: []error{lostBind()}}
+		l, err := NewLDAPWithFactory(fakeLDAPOpts(), log.GetLevel(), srv.factory)
+		require.Error(t, err)
+		require.Nil(t, l.client)
+		require.Equal(t, 1, srv.closes)
+	})
+
+	t.Run("rebind", func(t *testing.T) {
+		srv := &fakeLDAPServer{}
+		l := newFakeLDAP(t, srv)
+		srv.searchErrs = []error{lostBind()}
+		srv.probeErrs = []error{lostBind()}
+
+		ok, err := l.GetSuperuser("test")
+		require.Error(t, err)
+		require.False(t, ok)
+		require.Equal(t, 1, srv.searches, "no search on the unbound connection")
+		require.Equal(t, 2, srv.closes, "the old connection and the unbound one")
+		require.Nil(t, l.client)
+
+		ok, err = l.GetSuperuser("test")
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, 3, srv.dials)
+	})
+
+	t.Run("network error", func(t *testing.T) {
+		srv := &fakeLDAPServer{probeErrs: []error{ldap.NewError(ldap.ErrorNetwork, errors.New("connection reset"))}}
+		_, err := NewLDAPWithFactory(fakeLDAPOpts(), log.GetLevel(), srv.factory)
+		require.Error(t, err)
+		require.Equal(t, 1, srv.closes)
+	})
+
+	// Another answer shows that the server took the request as bound, for example an ldap_user_dn
+	// that the service account may not read.
+	for _, code := range []uint16{ldap.LDAPResultNoSuchObject, ldap.LDAPResultInvalidDNSyntax} {
+		t.Run("answer "+ldap.LDAPResultCodeMap[code], func(t *testing.T) {
+			srv := &fakeLDAPServer{probeErrs: []error{ldap.NewError(code, errors.New("refused"))}}
+			l := newFakeLDAP(t, srv)
+			require.NotNil(t, l.client)
+			require.Zero(t, srv.closes)
+		})
+	}
 }
